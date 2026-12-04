@@ -1,0 +1,22 @@
+# Build outputs
+bin/
+obj/
+Release/
+*.dll
+*.pdb
+*.exe
+*.zip
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+
+# OS / Temp
+Thumbs.db
+.DS_Store
+*.tmp
+*.log

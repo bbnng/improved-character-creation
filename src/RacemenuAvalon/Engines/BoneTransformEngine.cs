@@ -1,0 +1,999 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using Awaken.Kandra;
+using Awaken.Kandra.Data;
+using Awaken.Kandra.Managers;
+using Awaken.TG.Main.Fights.NPCs;
+using HarmonyLib;
+using RacemenuAvalon.Core;
+using Unity.Collections;
+using Unity.Jobs;
+using Unity.Mathematics;
+using UnityEngine;
+
+namespace RacemenuAvalon.Engines;
+
+public enum ProportionScaleMode
+{
+    TorsoGirth,      // Non-propagating width & depth (height = 1) — Hips, Waist, Chest, Neck
+    LimbGirth,       // Non-propagating cross-section perpendicular to bone length — Arms, Legs
+    ShouldersSpan,   // Clavicle girth + outward arm-tree shift
+    Hierarchical     // Uniform scale propagating to descendant bones around joint pivot — Head, Hands, Feet
+}
+
+public sealed class ProportionGroup
+{
+    public string Id;
+    public string Label;
+    public string[] BonePatterns;
+    public bool MirrorPair;
+    public ProportionScaleMode Mode;
+    public float DepthRatio = 0.85f;
+}
+
+/// <summary>
+/// Skeleton / Bone Transform Engine (Non-Propagating Kandra Affine Matrices, Floor-Anchored Height & Anatomical BodyFat).
+/// Computes exact final affine float3x4 bone matrices directly for Kandra's RigManager._inputBonesArray WITHOUT mutating
+/// Unity Transform.localScale (so scaling Hips/Waist/Chest NEVER stretches or squashes child bones!).
+/// </summary>
+public sealed class BoneTransformEngine
+{
+    public static readonly ProportionGroup[] StandardProportions =
+    {
+        new ProportionGroup { Id = "Head", Label = "Head Scale", BonePatterns = new[] { "head" }, Mode = ProportionScaleMode.Hierarchical },
+        new ProportionGroup { Id = "Neck", Label = "Neck Width", BonePatterns = new[] { "neck" }, Mode = ProportionScaleMode.TorsoGirth, DepthRatio = 0.90f },
+        new ProportionGroup { Id = "Shoulders", Label = "Shoulder Width", BonePatterns = new[] { "clavicle", "shoulder" }, MirrorPair = true, Mode = ProportionScaleMode.ShouldersSpan, DepthRatio = 0.50f },
+        new ProportionGroup { Id = "Waist", Label = "Waist / Mid Spine", BonePatterns = new[] { "spine_01", "spine_02", "spine1", "waist", "spine" }, Mode = ProportionScaleMode.TorsoGirth, DepthRatio = 0.85f },
+        new ProportionGroup { Id = "Pelvis", Label = "Hip Width", BonePatterns = new[] { "pelvis", "hips" }, Mode = ProportionScaleMode.TorsoGirth, DepthRatio = 0.65f },
+        new ProportionGroup { Id = "UpperArms", Label = "Upper Arms", BonePatterns = new[] { "upperarm", "leftarm", "rightarm", "arm_l", "arm_r" }, MirrorPair = true, Mode = ProportionScaleMode.LimbGirth },
+        new ProportionGroup { Id = "Forearms", Label = "Forearms", BonePatterns = new[] { "lowerarm", "forearm" }, MirrorPair = true, Mode = ProportionScaleMode.LimbGirth },
+        new ProportionGroup { Id = "Hands", Label = "Hands", BonePatterns = new[] { "hand_l", "hand_r", "lefthand", "righthand" }, MirrorPair = true, Mode = ProportionScaleMode.Hierarchical },
+        new ProportionGroup { Id = "Thighs", Label = "Thighs", BonePatterns = new[] { "thigh", "upleg" }, MirrorPair = true, Mode = ProportionScaleMode.LimbGirth },
+        new ProportionGroup { Id = "Calves", Label = "Calves / Shins", BonePatterns = new[] { "calf", "shin", "leftleg", "rightleg", "leg_l", "leg_r" }, MirrorPair = true, Mode = ProportionScaleMode.LimbGirth },
+        new ProportionGroup { Id = "Feet", Label = "Feet", BonePatterns = new[] { "foot_l", "foot_r", "leftfoot", "rightfoot" }, MirrorPair = true, Mode = ProportionScaleMode.Hierarchical },
+    };
+
+    private enum AnatomicalRole
+    {
+        None,
+        Hips,
+        LowerSpine,
+        MidSpine,
+        UpperSpine,
+        Neck,
+        Head,
+        ShoulderL,
+        ShoulderR,
+        ShoulderMuscleFix,
+        Breast,
+        UpperArmL,
+        UpperArmR,
+        Forearm,
+        Hand,
+        Thigh,
+        Calf,
+        Foot
+    }
+
+    private struct BoneMeta
+    {
+        public string Name;
+        public int ParentIndex;
+        public int WidthAxis;   // Local axis (0=X,1=Y,2=Z) closest to rig.right
+        public int HeightAxis;  // Local axis closest to rig.up
+        public int DepthAxis;   // Remaining axis (closest to rig.forward)
+        public int LengthAxis;  // Local axis closest to child bone direction (for limbs)
+        public AnatomicalRole Role;
+        public bool IsHierarchicalRoot; // Head, Hand, Foot
+    }
+
+    private readonly List<string> _availableBones = new List<string>();
+    private readonly Dictionary<string, int> _boneNameToIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    private BoneMeta[] _boneMeta = Array.Empty<BoneMeta>();
+    private KandraRig _cachedRig;
+    private Transform _cachedRoot;
+    private float _forwardSign = 1f;
+    private bool _hasBreastBones;
+
+    // Reusable per-frame scratch buffers for hierarchical / shoulder offset propagation (zero GC!)
+    private Vector3[] _scratchWorldPos = Array.Empty<Vector3>();
+    private float3x4[] _scratchMatrices = Array.Empty<float3x4>();
+    private int _preparedFrame = -1;
+    private KandraRig _preparedRig;
+
+    private static AccessTools.FieldRef<RigManager, uint> _refBonesInFlight;
+    private static AccessTools.FieldRef<RigManager, JobHandle> _refReadTransform;
+    private static AccessTools.FieldRef<RigManager, NativeArray<Bone>> _refInputBonesArray;
+    private static bool _rigRefsResolved;
+
+    public IReadOnlyList<string> AvailableBones => _availableBones;
+
+    public bool HasActiveOverrides
+    {
+        get
+        {
+            var state = Plugin.ActiveState;
+            if (state == null) return false;
+            if (!Mathf.Approximately(state.OverallHeight, 1.0f)) return true;
+            if (!Mathf.Approximately(state.BodyFat, 0.0f)) return true;
+            if (state.BoneTransforms == null || state.BoneTransforms.Count == 0) return false;
+            foreach (var kv in state.BoneTransforms)
+            {
+                if (kv.Value != null && !kv.Value.IsIdentity) return true;
+            }
+            return false;
+        }
+    }
+
+    public void RefreshRig(TargetContext ctx, bool force = false)
+    {
+        if (ctx == null || !ctx.IsValid) return;
+        if (!force && _cachedRig == ctx.Rig && _cachedRoot == ctx.RootObject.transform && _boneMeta.Length > 0)
+            return;
+
+        _cachedRig = ctx.Rig;
+        _cachedRoot = ctx.RootObject.transform;
+        _availableBones.Clear();
+        _boneNameToIndex.Clear();
+        _preparedFrame = -1;
+        _preparedRig = null;
+
+        if (_cachedRig == null || _cachedRig.bones == null || _cachedRig.bones.Length == 0)
+        {
+            _boneMeta = Array.Empty<BoneMeta>();
+            return;
+        }
+
+        Transform[] bones = _cachedRig.bones;
+        int count = bones.Length;
+        _boneMeta = new BoneMeta[count];
+        _scratchWorldPos = new Vector3[count];
+        _scratchMatrices = new float3x4[count];
+
+        var transformToIdx = new Dictionary<Transform, int>(count);
+        for (int i = 0; i < count; i++)
+        {
+            var t = bones[i];
+            if (t == null) continue;
+            if (!transformToIdx.ContainsKey(t))
+                transformToIdx[t] = i;
+
+            string name = (_cachedRig.boneNames != null && i < _cachedRig.boneNames.Length)
+                ? _cachedRig.boneNames[i].ToString()
+                : t.name;
+            if (string.IsNullOrEmpty(name)) name = t.name;
+
+            _boneMeta[i].Name = name;
+            _boneMeta[i].ParentIndex = -1;
+
+            if (!_boneNameToIndex.ContainsKey(name))
+            {
+                _boneNameToIndex[name] = i;
+                _availableBones.Add(name);
+            }
+        }
+
+        // Resolve parent bone indices strictly from Transform hierarchy
+        for (int i = 0; i < count; i++)
+        {
+            var t = bones[i];
+            if (t == null) continue;
+            var p = t.parent;
+            while (p != null)
+            {
+                if (transformToIdx.TryGetValue(p, out int pIdx) && pIdx != i)
+                {
+                    _boneMeta[i].ParentIndex = pIdx;
+                    break;
+                }
+                p = p.parent;
+            }
+        }
+
+        // Compute anatomical local axes & primary child bone length axis
+        Transform rigTf = _cachedRig.transform;
+        Vector3 rigRight = rigTf != null ? rigTf.right.normalized : Vector3.right;
+        Vector3 rigUp = rigTf != null ? rigTf.up.normalized : Vector3.up;
+        Vector3 rigFwd = rigTf != null ? rigTf.forward.normalized : Vector3.forward;
+
+        // Verify true anatomical front direction using Foot -> Toe vector (fallback +1f)
+        _forwardSign = 1f;
+        Transform footTf = null, toeTf = null;
+        for (int i = 0; i < count; i++)
+        {
+            var t = bones[i];
+            if (t == null) continue;
+            string l = (_boneMeta[i].Name ?? "").ToLowerInvariant();
+            if (footTf == null && (l == "leftfoot" || l.EndsWith("foot_l"))) footTf = t;
+            if (toeTf == null && (l.Contains("lefttoe") || l.Contains("toe_l") || l.Contains("toebase"))) toeTf = t;
+        }
+        if (footTf != null && toeTf != null)
+        {
+            Vector3 ft = toeTf.position - footTf.position;
+            if (ft.sqrMagnitude > 1e-5f && Vector3.Dot(ft.normalized, rigFwd) < -0.1f)
+                _forwardSign = -1f;
+        }
+
+        // First child map (skipping fix/hair/twist/ik bones) for limb length axis detection
+        var primaryChild = new int[count];
+        for (int i = 0; i < count; i++) primaryChild[i] = -1;
+        for (int i = 0; i < count; i++)
+        {
+            int p = _boneMeta[i].ParentIndex;
+            if (p < 0 || p >= count || primaryChild[p] >= 0) continue;
+            string n = (_boneMeta[i].Name ?? "").ToLowerInvariant();
+            if (n.Contains("fix") || n.Contains("hair") || n.Contains("twist") || n.Contains("ik") || n.Contains("socket"))
+                continue;
+            primaryChild[p] = i;
+        }
+
+        _hasBreastBones = false;
+        for (int i = 0; i < count; i++)
+        {
+            var t = bones[i];
+            if (t == null) continue;
+
+            Vector3 ax0 = t.right.normalized;
+            Vector3 ax1 = t.up.normalized;
+            Vector3 ax2 = t.forward.normalized;
+
+            int wAxis = PickBestAxis(ax0, ax1, ax2, rigRight, excludeA: -1);
+            int hAxis = PickBestAxis(ax0, ax1, ax2, rigUp, excludeA: wAxis);
+            int dAxis = 3 - wAxis - hAxis;
+
+            int lenAxis = hAxis;
+            int cIdx = primaryChild[i];
+            if (cIdx >= 0 && bones[cIdx] != null)
+            {
+                Vector3 toChild = bones[cIdx].position - t.position;
+                if (toChild.sqrMagnitude > 1e-6f)
+                    lenAxis = PickBestAxis(ax0, ax1, ax2, toChild.normalized, excludeA: -1);
+            }
+
+            var role = ClassifyRole(_boneMeta[i].Name);
+            if (role == AnatomicalRole.Breast) _hasBreastBones = true;
+            _boneMeta[i].WidthAxis = wAxis;
+            _boneMeta[i].HeightAxis = hAxis;
+            _boneMeta[i].DepthAxis = dAxis;
+            _boneMeta[i].LengthAxis = lenAxis;
+            _boneMeta[i].Role = role;
+            _boneMeta[i].IsHierarchicalRoot = role == AnatomicalRole.Head || role == AnatomicalRole.Hand || role == AnatomicalRole.Foot;
+        }
+
+        _availableBones.Sort(StringComparer.OrdinalIgnoreCase);
+        Plugin.Log.LogInfo($"[Bones] Bound rig ({count} bones, hasBreast={_hasBreastBones}, fwdSign={_forwardSign:+0;-0}).");
+    }
+
+    private static int PickBestAxis(Vector3 a0, Vector3 a1, Vector3 a2, Vector3 targetDir, int excludeA)
+    {
+        float d0 = excludeA == 0 ? -1f : Mathf.Abs(Vector3.Dot(a0, targetDir));
+        float d1 = excludeA == 1 ? -1f : Mathf.Abs(Vector3.Dot(a1, targetDir));
+        float d2 = excludeA == 2 ? -1f : Mathf.Abs(Vector3.Dot(a2, targetDir));
+        if (d0 >= d1 && d0 >= d2) return 0;
+        if (d1 >= d0 && d1 >= d2) return 1;
+        return 2;
+    }
+
+    private static AnatomicalRole ClassifyRole(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName)) return AnatomicalRole.None;
+        string l = rawName.ToLowerInvariant();
+
+        // Catch dedicated breast/pec and shoulder/deltoid fix bones before skipping generic "fix"
+        if (l.Contains("breast") || l.Contains("boob") || l.Contains("pectoral"))
+            return AnatomicalRole.Breast;
+        if (l.Contains("deltoid") || l.Contains("delt") || (l.Contains("shoulder") && l.Contains("fix")))
+            return AnatomicalRole.ShoulderMuscleFix;
+
+        if (l.Contains("fix") || l.Contains("hair") || l.Contains("twist") || l.Contains("ik") ||
+            l.Contains("socket") || l.Contains("finger") || l.Contains("toe") || l.Contains("thumb") ||
+            l.Contains("index") || l.Contains("middle") || l.Contains("ring") || l.Contains("pinky"))
+            return AnatomicalRole.None;
+
+        if (l == "hips" || l == "pelvis" || l.EndsWith(":hips") || l.EndsWith("_hips") || l.EndsWith("_pelvis"))
+            return AnatomicalRole.Hips;
+        if (l == "spine" || l == "spine_01" || l.EndsWith(":spine"))
+            return AnatomicalRole.LowerSpine;
+        if (l == "spine1" || l == "spine_02" || l.Contains("waist"))
+            return AnatomicalRole.MidSpine;
+        if (l == "spine2" || l == "spine_03" || l.Contains("chest"))
+            return AnatomicalRole.UpperSpine;
+        if (l.Contains("neck"))
+            return AnatomicalRole.Neck;
+        if (l == "head" || l.EndsWith(":head") || l.EndsWith("_head"))
+            return AnatomicalRole.Head;
+        if (l.Contains("shoulder") || l.Contains("clavicle"))
+            return l.Contains("right") || l.EndsWith("_r") ? AnatomicalRole.ShoulderR : AnatomicalRole.ShoulderL;
+        if (l.Contains("forearm") || l.Contains("lowerarm"))
+            return AnatomicalRole.Forearm;
+        if (l.Contains("upperarm") || l == "leftarm" || l == "rightarm" || l.EndsWith("arm_l") || l.EndsWith("arm_r"))
+            return l.Contains("right") || l.EndsWith("_r") ? AnatomicalRole.UpperArmR : AnatomicalRole.UpperArmL;
+        if (l == "lefthand" || l == "righthand" || l.EndsWith("hand_l") || l.EndsWith("hand_r"))
+            return AnatomicalRole.Hand;
+        if (l.Contains("upleg") || l.Contains("thigh"))
+            return AnatomicalRole.Thigh;
+        if (l == "leftleg" || l == "rightleg" || l.Contains("calf") || l.Contains("shin") || l.EndsWith("leg_l") || l.EndsWith("leg_r"))
+            return AnatomicalRole.Calf;
+        if (l == "leftfoot" || l == "rightfoot" || l.EndsWith("foot_l") || l.EndsWith("foot_r"))
+            return AnatomicalRole.Foot;
+
+        return AnatomicalRole.None;
+    }
+
+    /// <summary>
+    /// Slider label for local scale axis <paramref name="axis"/> (0=X,1=Y,2=Z) of <paramref name="boneName"/>, naming the
+    /// anatomical direction that local axis actually maps to on this rig (Length / Width / Height / Depth / Girth).
+    /// Hierarchical roots (Head, Hands, Feet) use X as their uniform whole-part scale and Y/Z as relative stretches.
+    /// </summary>
+    public string DescribeScaleAxis(string boneName, int axis)
+    {
+        string axisName = axis == 0 ? "X" : (axis == 1 ? "Y" : "Z");
+        if (string.IsNullOrEmpty(boneName) || !_boneNameToIndex.TryGetValue(boneName, out int idx) || idx < 0 || idx >= _boneMeta.Length)
+            return "Scale " + axisName;
+
+        var meta = _boneMeta[idx];
+        if (meta.IsHierarchicalRoot && axis == 0)
+            return "Scale X (Uniform)";
+
+        string role;
+        bool isLimb = meta.Role == AnatomicalRole.UpperArmL || meta.Role == AnatomicalRole.UpperArmR || meta.Role == AnatomicalRole.Forearm ||
+                      meta.Role == AnatomicalRole.Thigh || meta.Role == AnatomicalRole.Calf || meta.Role == AnatomicalRole.Hand ||
+                      meta.Role == AnatomicalRole.Foot;
+        if (isLimb && axis == meta.LengthAxis) role = "Length";
+        else if (isLimb) role = "Girth";
+        else if (axis == meta.WidthAxis) role = "Width";
+        else if (axis == meta.HeightAxis) role = "Height";
+        else role = "Depth";
+        return "Scale " + axisName + " (" + role + ")";
+    }
+
+    public List<string> FindMatchingBones(ProportionGroup group)
+    {
+        var matches = new List<string>();
+        foreach (string b in _availableBones)
+        {
+            string lower = b.ToLowerInvariant();
+            if (lower.Contains("twist") || lower.Contains("ik") || lower.Contains("socket") ||
+                lower.Contains("finger") || lower.Contains("toe") || lower.Contains("fix") || lower.Contains("hair"))
+                continue;
+
+            // Avoid matching "spine2" inside Waist's "spine" pattern
+            if (group.Id == "Waist" && (lower.Contains("spine2") || lower.Contains("spine_03")))
+                continue;
+
+            foreach (string pat in group.BonePatterns)
+            {
+                if (pat == "spine" ? (lower == "spine" || lower.EndsWith(":spine")) : lower.Contains(pat))
+                {
+                    matches.Add(b);
+                    break;
+                }
+            }
+        }
+        return matches;
+    }
+
+    public float GetGroupUniformScale(RaceMenuState state, ProportionGroup group)
+    {
+        var bones = FindMatchingBones(group);
+        if (bones.Count == 0) return 1f;
+        string b = bones[0];
+        if (!state.BoneTransforms.TryGetValue(b, out var entry) || entry == null) return 1f;
+
+        if (!_boneNameToIndex.TryGetValue(b, out int idx) || idx < 0 || idx >= _boneMeta.Length)
+            return entry.Scale.x;
+
+        var meta = _boneMeta[idx];
+        Vector3 s = entry.Scale;
+        if (group.Mode == ProportionScaleMode.Hierarchical)
+            return s.x;
+        if (group.Mode == ProportionScaleMode.LimbGirth)
+            return GetAxis(s, meta.LengthAxis == 0 ? 1 : 0);
+        return GetAxis(s, meta.WidthAxis);
+    }
+
+    public void SetGroupScale(RaceMenuState state, ProportionGroup group, float value)
+    {
+        // Only the axes this proportion group OWNS are written; any other per-axis edit made in Individual
+        // Bones on the same bone (e.g. an Upper Arm LENGTH stretch, a Neck HEIGHT, Head relative Y/Z) is preserved.
+        var bones = FindMatchingBones(group);
+        foreach (string b in bones)
+        {
+            state.BoneTransforms.TryGetValue(b, out var existing);
+            Vector3 cur = existing != null ? new Vector3(existing.Scale.x, existing.Scale.y, existing.Scale.z) : Vector3.one;
+            Vector3 next;
+
+            if (!_boneNameToIndex.TryGetValue(b, out int idx) || idx < 0 || idx >= _boneMeta.Length)
+            {
+                next = new Vector3(value, value, value);
+            }
+            else
+            {
+                var meta = _boneMeta[idx];
+                next = cur;
+                switch (group.Mode)
+                {
+                    case ProportionScaleMode.Hierarchical:
+                    {
+                        // X = uniform part scale; Y/Z are stored relative to X -> keep their ratios
+                        float oldX = Mathf.Abs(cur.x) > 0.01f ? cur.x : 1f;
+                        next = new Vector3(value, cur.y / oldX * value, cur.z / oldX * value);
+                        break;
+                    }
+                    case ProportionScaleMode.LimbGirth:
+                    {
+                        float g = Mathf.Clamp(value, 0.35f, 2.5f);
+                        if (meta.LengthAxis != 0) next.x = g;
+                        if (meta.LengthAxis != 1) next.y = g;
+                        if (meta.LengthAxis != 2) next.z = g;
+                        break;
+                    }
+                    case ProportionScaleMode.TorsoGirth:
+                    case ProportionScaleMode.ShouldersSpan:
+                    {
+                        float depthVal = 1f + (value - 1f) * group.DepthRatio;
+                        SetAxisV(ref next, meta.WidthAxis, Mathf.Clamp(value, 0.35f, 2.5f));
+                        SetAxisV(ref next, meta.DepthAxis, Mathf.Clamp(depthVal, 0.35f, 2.5f));
+                        break;
+                    }
+                }
+            }
+
+            var entry = existing ?? GetOrCreateBoneEntry(state, b);
+            entry.Scale = new SerializableVector3(next.x, next.y, next.z);
+            if (entry.IsIdentity) state.BoneTransforms.Remove(b);
+        }
+    }
+
+    private static void SetAxisV(ref Vector3 v, int axis, float val)
+    {
+        if (axis == 0) v.x = val;
+        else if (axis == 1) v.y = val;
+        else v.z = val;
+    }
+
+    /// <summary>Drives vanilla 'Fat' body blendshape cleanly alongside anatomical bone girth.</summary>
+    public void ApplyBodyFatBlendshape(TargetContext ctx, float bodyFat)
+    {
+        if (ctx == null || !ctx.IsValid) return;
+        float bsWeight = bodyFat > 0f ? Mathf.Clamp(bodyFat * 1.35f, 0f, 1.5f) : 0f;
+        foreach (var m in Plugin.Morphs.DiscoveredMorphs)
+        {
+            if (m.Category == MorphCategory.Body && m.Name.IndexOf("fat", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                Plugin.Morphs.ApplySingle(ctx, m.Name, bsWeight);
+            }
+        }
+    }
+
+    public BoneTransformEntry GetOrCreateBoneEntry(RaceMenuState state, string boneName)
+    {
+        if (!state.BoneTransforms.TryGetValue(boneName, out var entry))
+        {
+            entry = new BoneTransformEntry();
+            state.BoneTransforms[boneName] = entry;
+        }
+        return entry;
+    }
+
+    public static readonly string[] BoneCategoryOrder =
+    {
+        "Head & Spine Bones",
+        "Torso & Shoulder Bones",
+        "Arm & Hand Bones",
+        "Leg & Foot Bones",
+        "Fingers & Toes",
+        "Hair & Auxiliary Bones"
+    };
+
+    public string FindMirrorBone(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName)) return null;
+
+        string candidate = null;
+        if (rawName.IndexOf("Left", StringComparison.Ordinal) >= 0)
+            candidate = rawName.Replace("Left", "Right");
+        else if (rawName.IndexOf("Right", StringComparison.Ordinal) >= 0)
+            candidate = rawName.Replace("Right", "Left");
+        else if (rawName.IndexOf("left", StringComparison.Ordinal) >= 0)
+            candidate = rawName.Replace("left", "right");
+        else if (rawName.IndexOf("right", StringComparison.Ordinal) >= 0)
+            candidate = rawName.Replace("right", "left");
+        else if (rawName.EndsWith("_L", StringComparison.Ordinal))
+            candidate = rawName.Substring(0, rawName.Length - 2) + "_R";
+        else if (rawName.EndsWith("_R", StringComparison.Ordinal))
+            candidate = rawName.Substring(0, rawName.Length - 2) + "_L";
+        else if (rawName.EndsWith("_l", StringComparison.Ordinal))
+            candidate = rawName.Substring(0, rawName.Length - 2) + "_r";
+        else if (rawName.EndsWith("_r", StringComparison.Ordinal))
+            candidate = rawName.Substring(0, rawName.Length - 2) + "_l";
+        else if (rawName.Contains("_L_"))
+            candidate = rawName.Replace("_L_", "_R_");
+        else if (rawName.Contains("_R_"))
+            candidate = rawName.Replace("_R_", "_L_");
+
+        if (!string.IsNullOrEmpty(candidate) && _boneNameToIndex.ContainsKey(candidate))
+            return candidate;
+        return null;
+    }
+
+    public static string GetBoneCategory(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName)) return "Hair & Auxiliary Bones";
+        string l = rawName.ToLowerInvariant();
+        if (l.Contains("hair") || l.Contains("cloth") || l.Contains("cape") || l.Contains("skirt") ||
+            l.Contains("cloak") || l.Contains("beard") || l.Contains("socket") || l.Contains("ik") ||
+            l.Contains("root") || l.Contains("weapon") || l.Contains("prop") || l.Contains("camera"))
+            return "Hair & Auxiliary Bones";
+
+        if (l.Contains("thumb") || l.Contains("index") || l.Contains("middle") || l.Contains("ring") ||
+            l.Contains("pinky") || l.Contains("finger") || l.Contains("toe"))
+            return "Fingers & Toes";
+
+        if (l.Contains("head") || l.Contains("neck") || l.Contains("spine") || l == "hips" || l == "pelvis" ||
+            l.EndsWith(":hips") || l.EndsWith("_hips") || l.EndsWith("_pelvis") || l.Contains("jaw") || l.Contains("eye"))
+            return "Head & Spine Bones";
+
+        if (l.Contains("shoulder") || l.Contains("clavicle") || l.Contains("breast") || l.Contains("chest") ||
+            l.Contains("pectoral") || l.Contains("deltoid") || l.Contains("scapula") || l.Contains("rib") || l.Contains("trap"))
+            return "Torso & Shoulder Bones";
+
+        if (l.Contains("arm") || l.Contains("elbow") || l.Contains("wrist") || l.Contains("hand") ||
+            l.Contains("bicep") || l.Contains("tricep"))
+            return "Arm & Hand Bones";
+
+        if (l.Contains("leg") || l.Contains("thigh") || l.Contains("calf") || l.Contains("shin") ||
+            l.Contains("knee") || l.Contains("ankle") || l.Contains("foot") || l.Contains("heel") ||
+            l.Contains("glute") || l.Contains("butt") || l.Contains("hip"))
+            return "Leg & Foot Bones";
+
+        return "Hair & Auxiliary Bones";
+    }
+
+    public static string GetFriendlyBoneName(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName)) return "";
+        string s = rawName;
+        int colon = s.LastIndexOf(':');
+        if (colon >= 0 && colon + 1 < s.Length) s = s.Substring(colon + 1);
+
+        string lower = s.ToLowerInvariant();
+        if (lower == "hips" || lower == "pelvis") return "Pelvis / Hips";
+        if (lower == "spine" || lower == "spine_01") return "Lower Spine";
+        if (lower == "spine1" || lower == "spine_02") return "Mid Spine";
+        if (lower == "spine2" || lower == "spine_03") return "Upper Spine";
+        if (lower == "neck" || lower == "neck_01") return "Neck";
+        if (lower == "head") return "Head";
+        if (lower == "leftshoulder" || lower == "clavicle_l") return "Clavicle / Shoulder (Left)";
+        if (lower == "rightshoulder" || lower == "clavicle_r") return "Clavicle / Shoulder (Right)";
+        if (lower == "leftbreast" || lower == "breast_l") return "Chest / Breast Bone (Left)";
+        if (lower == "rightbreast" || lower == "breast_r") return "Chest / Breast Bone (Right)";
+        if (lower == "leftarm" || lower == "upperarm_l") return "Upper Arm (Left)";
+        if (lower == "rightarm" || lower == "upperarm_r") return "Upper Arm (Right)";
+        if (lower == "leftforearm" || lower == "lowerarm_l") return "Forearm (Left)";
+        if (lower == "rightforearm" || lower == "lowerarm_r") return "Forearm (Right)";
+        if (lower == "lefthand" || lower == "hand_l") return "Hand (Left)";
+        if (lower == "righthand" || lower == "hand_r") return "Hand (Right)";
+        if (lower == "leftupleg" || lower == "thigh_l") return "Thigh (Left)";
+        if (lower == "rightupleg" || lower == "thigh_r") return "Thigh (Right)";
+        if (lower == "leftleg" || lower == "calf_l") return "Calf / Shin (Left)";
+        if (lower == "rightleg" || lower == "calf_r") return "Calf / Shin (Right)";
+        if (lower == "leftfoot" || lower == "foot_l") return "Foot (Left)";
+        if (lower == "rightfoot" || lower == "foot_r") return "Foot (Right)";
+        if (lower == "lefttoebase" || lower == "toe_l") return "Toes (Left)";
+        if (lower == "righttoebase" || lower == "toe_r") return "Toes (Right)";
+
+        string sideTag = null;
+        if (s.StartsWith("Left", StringComparison.OrdinalIgnoreCase)) { sideTag = "Left"; s = s.Substring(4); }
+        else if (s.StartsWith("Right", StringComparison.OrdinalIgnoreCase)) { sideTag = "Right"; s = s.Substring(5); }
+        else if (s.EndsWith("_L", StringComparison.OrdinalIgnoreCase)) { sideTag = "Left"; s = s.Substring(0, s.Length - 2); }
+        else if (s.EndsWith("_R", StringComparison.OrdinalIgnoreCase)) { sideTag = "Right"; s = s.Substring(0, s.Length - 2); }
+        else if (s.Contains("_L_")) { sideTag = "Left"; s = s.Replace("_L_", "_"); }
+        else if (s.Contains("_R_")) { sideTag = "Right"; s = s.Replace("_R_", "_"); }
+
+        // Prettify common rig tokens
+        s = s.Replace("HandThumb", "Thumb ")
+             .Replace("HandIndex", "Index Finger ")
+             .Replace("HandMiddle", "Middle Finger ")
+             .Replace("HandRing", "Ring Finger ")
+             .Replace("HandPinky", "Pinky Finger ")
+             .Replace("UpLeg", "Thigh")
+             .Replace("ForeArm", "Forearm")
+             .Replace("ToeBase", "Toes")
+             .Replace("Fix", " Joint ")
+             .Replace("_F_", " Front ")
+             .Replace("_B_", " Back ")
+             .Replace("_", " ");
+
+        // Insert spaces in CamelCase / digit boundaries
+        var sb = new System.Text.StringBuilder(s.Length + 8);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (i > 0 && c != ' ' && s[i - 1] != ' ')
+            {
+                bool prevLower = char.IsLower(s[i - 1]);
+                bool curUpper = char.IsUpper(c);
+                bool curDigit = char.IsDigit(c) && !char.IsDigit(s[i - 1]);
+                if ((prevLower && curUpper) || curDigit)
+                    sb.Append(' ');
+            }
+            sb.Append(c);
+        }
+
+        string cleaned = System.Text.RegularExpressions.Regex.Replace(sb.ToString().Trim(), @"\s+", " ");
+        if (string.IsNullOrEmpty(cleaned)) cleaned = rawName;
+        return sideTag != null ? $"{cleaned} ({sideTag})" : cleaned;
+    }
+
+    public void ResetAll(RaceMenuState state)
+    {
+        state.OverallHeight = 1.0f;
+        state.BodyFat = 0.0f;
+        state.GlutesSize = 1.0f;
+        state.DeltoidSize = 1.0f;
+        state.UpperTorsoSize = 1.0f;
+        state.ChestBustSize = 1.0f;
+        state.BoneTransforms.Clear();
+        state.MuscleMorphs.Clear();
+        if (Plugin.Target.IsValid)
+        {
+            ApplyBodyFatBlendshape(Plugin.Target, 0f);
+            Plugin.BodyMorphs?.ForceRestoreBase(Plugin.Target);
+        }
+    }
+
+    /// <summary>Ensures rig metadata stays bound to the active hero before Kandra reads transforms.</summary>
+    public void ApplyTransformsToSkeleton()
+    {
+        if (!HasActiveOverrides) return;
+        if (_cachedRig == null || _cachedRoot == null || (Plugin.Target.Rig != null && _cachedRig != Plugin.Target.Rig))
+        {
+            if (Plugin.Target.Refresh())
+                RefreshRig(Plugin.Target, force: true);
+        }
+        _preparedFrame = -1;
+    }
+
+    public static float3x4 MatrixToAffine3x4(Matrix4x4 m)
+    {
+        return new float3x4(
+            new float3(m.m00, m.m10, m.m20),
+            new float3(m.m01, m.m11, m.m21),
+            new float3(m.m02, m.m12, m.m22),
+            new float3(m.m03, m.m13, m.m23));
+    }
+
+    /// <summary>
+    /// Computes ALL final bone matrices for the hero's rig once per frame (used identically by BOTH
+    /// Kandra GPU skinning AND SculptEngine CPU raycasting!).
+    /// </summary>
+    public void PrepareFrameMatrices(KandraRig rig)
+    {
+        if (rig == null || rig.bones == null) return;
+        if (_preparedFrame == Time.frameCount && _preparedRig == rig && _scratchMatrices.Length >= rig.bones.Length)
+            return;
+
+        if (_cachedRig != rig || _boneMeta.Length != rig.bones.Length)
+        {
+            if (Plugin.Target.Rig == rig)
+                RefreshRig(Plugin.Target, force: true);
+        }
+
+        Transform[] bones = rig.bones;
+        int count = bones.Length;
+        if (_scratchMatrices.Length < count)
+        {
+            _scratchMatrices = new float3x4[count];
+            _scratchWorldPos = new Vector3[count];
+        }
+
+        var state = Plugin.ActiveState;
+        float height = state != null ? Mathf.Clamp(state.OverallHeight, 0.60f, 1.50f) : 1.0f;
+        float fat = state != null ? Mathf.Clamp(state.BodyFat, -0.50f, 1.00f) : 0.0f;
+
+        Transform rigTf = rig.transform;
+        Vector3 floorPivot = rigTf != null ? rigTf.position : Vector3.zero;
+        Vector3 rigRight = rigTf != null ? rigTf.right.normalized : Vector3.right;
+        Vector3 rigUp = rigTf != null ? rigTf.up.normalized : Vector3.up;
+        Vector3 rigForward = (rigTf != null ? rigTf.forward.normalized : Vector3.forward) * _forwardSign;
+
+        // Precompute shoulder-span outward offset (so Shoulder Width genuinely widens/narrows arms cleanly!)
+        bool hasBoneEntries = state != null && state.BoneTransforms != null && state.BoneTransforms.Count > 0;
+        float shoulderSpanShiftL = 0f;
+        float shoulderSpanShiftR = 0f;
+        if (hasBoneEntries && _boneMeta.Length == count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var role = _boneMeta[i].Role;
+                if (role != AnatomicalRole.ShoulderL && role != AnatomicalRole.ShoulderR) continue;
+                if (state.BoneTransforms.TryGetValue(_boneMeta[i].Name, out var sEntry) && sEntry != null)
+                {
+                    float sw = GetAxis(sEntry.Scale, _boneMeta[i].WidthAxis);
+                    float shift = (sw - 1f) * 0.048f;
+                    if (role == AnatomicalRole.ShoulderL) shoulderSpanShiftL = shift;
+                    else shoulderSpanShiftR = shift;
+                }
+            }
+        }
+
+        // Pass 1: Read pristine posed world matrices (preserving Kandra's exact native bone scale — ZERO jump at 100%!)
+        for (int i = 0; i < count; i++)
+        {
+            var t = bones[i];
+            if (t == null)
+            {
+                _scratchMatrices[i] = new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+                _scratchWorldPos[i] = Vector3.zero;
+                continue;
+            }
+            var m = MatrixToAffine3x4(t.localToWorldMatrix);
+            _scratchMatrices[i] = m;
+            _scratchWorldPos[i] = new Vector3(m.c3.x, m.c3.y, m.c3.z);
+        }
+
+        if (state != null && _boneMeta.Length == count)
+        {
+            // Determine side sign for Left/Right arms so Shoulder Span always shifts outward regardless of rig facing
+            float signL = -1f, signR = 1f;
+            int idxArmL = -1, idxArmR = -1;
+            for (int i = 0; i < count; i++)
+            {
+                if (_boneMeta[i].Role == AnatomicalRole.UpperArmL) idxArmL = i;
+                else if (_boneMeta[i].Role == AnatomicalRole.UpperArmR) idxArmR = i;
+            }
+            if (idxArmL >= 0 && idxArmR >= 0)
+            {
+                Vector3 diff = _scratchWorldPos[idxArmR] - _scratchWorldPos[idxArmL];
+                float proj = Vector3.Dot(diff, rigRight);
+                signR = proj >= 0f ? 1f : -1f;
+                signL = -signR;
+            }
+
+            // Pass 2: Apply per-bone non-propagating scales, BodyFat anatomy, individual offsets, shoulder arm shifts, & hierarchical scales
+            for (int i = 0; i < count; i++)
+            {
+                var meta = _boneMeta[i];
+                var m = _scratchMatrices[i];
+
+                // 2a. Start with non-propagating local scale = (1, 1, 1) and world offset = 0
+                Vector3 localScale = Vector3.one;
+                Vector3 worldPosOffset = Vector3.zero;
+
+                // 2b. Anatomical BodyFat girth + forward belly protrusion
+                if (Mathf.Abs(fat) > 0.001f)
+                {
+                    ApplyFatToBone(meta, fat, rigForward, ref localScale, ref worldPosOffset);
+                }
+
+                // 2c. User bone transforms (non-propagating for torso/limbs/individual bones; hierarchical handled in 2d!)
+                if (hasBoneEntries && !string.IsNullOrEmpty(meta.Name) && state.BoneTransforms.TryGetValue(meta.Name, out var entry) && entry != null)
+                {
+                    if (!meta.IsHierarchicalRoot)
+                    {
+                        Vector3 es = entry.Scale;
+                        localScale = new Vector3(localScale.x * es.x, localScale.y * es.y, localScale.z * es.z);
+                    }
+                    Vector3 po = entry.PositionOffset;
+                    if (po.sqrMagnitude > 1e-10f)
+                        worldPosOffset += rigRight * po.x + rigUp * po.y + rigForward * po.z;
+                }
+
+                // 2d. Walk ancestors for Hierarchical uniform scales (Head, Hands, Feet) AND Shoulder-span arm shift!
+                float hierScale = 1f;
+                Vector3 hierPivot = Vector3.zero;
+                bool hasHier = false;
+                Vector3 armShift = Vector3.zero;
+
+                if (hasBoneEntries)
+                {
+                    int cursor = i;
+                    int guard = 0;
+                    while (cursor >= 0 && cursor < count && guard++ < 64)
+                    {
+                        var cm = _boneMeta[cursor];
+                        if (cm.IsHierarchicalRoot && !string.IsNullOrEmpty(cm.Name) &&
+                            state.BoneTransforms.TryGetValue(cm.Name, out var he) && he != null)
+                        {
+                            float hs = he.Scale.x;
+                            if (!Mathf.Approximately(hs, 1f))
+                            {
+                                if (!hasHier)
+                                {
+                                    hierPivot = _scratchWorldPos[cursor];
+                                    hasHier = true;
+                                }
+                                hierScale *= hs;
+                            }
+                            // If cursor == i and user edited non-uniform Scale X/Y/Z on Head/Hand/Foot in Advanced Bones:
+                            if (cursor == i && (!Mathf.Approximately(he.Scale.y, he.Scale.x) || !Mathf.Approximately(he.Scale.z, he.Scale.x)))
+                            {
+                                float inv = Mathf.Abs(he.Scale.x) > 0.01f ? 1f / he.Scale.x : 1f;
+                                localScale = new Vector3(localScale.x, localScale.y * he.Scale.y * inv, localScale.z * he.Scale.z * inv);
+                            }
+                        }
+
+                        if (cm.Role == AnatomicalRole.UpperArmL && Mathf.Abs(shoulderSpanShiftL) > 1e-5f)
+                            armShift += rigRight * (signL * shoulderSpanShiftL);
+                        else if (cm.Role == AnatomicalRole.UpperArmR && Mathf.Abs(shoulderSpanShiftR) > 1e-5f)
+                            armShift += rigRight * (signR * shoulderSpanShiftR);
+
+                        cursor = cm.ParentIndex;
+                    }
+                }
+
+                // Apply hierarchical scale around joint pivot
+                if (hasHier)
+                {
+                    Vector3 curPos = new Vector3(m.c3.x, m.c3.y, m.c3.z);
+                    Vector3 scaledPos = hierPivot + (curPos - hierPivot) * hierScale;
+                    m.c3 = new float3(scaledPos.x, scaledPos.y, scaledPos.z);
+                    localScale *= hierScale;
+                }
+
+                // Apply local scale to bone basis columns (non-propagating!)
+                m.c0 *= localScale.x;
+                m.c1 *= localScale.y;
+                m.c2 *= localScale.z;
+
+                // Apply world offsets (belly forward shift + shoulder span shift + individual bone offset)
+                Vector3 totalOff = worldPosOffset + armShift;
+                if (totalOff.sqrMagnitude > 1e-10f)
+                    m.c3 += new float3(totalOff.x, totalOff.y, totalOff.z);
+
+                // 2e. Floor-anchored Overall Height (scales EVERYTHING cleanly from the character's feet!)
+                if (!Mathf.Approximately(height, 1.0f))
+                {
+                    m.c0 *= height;
+                    m.c1 *= height;
+                    m.c2 *= height;
+                    float3 p3 = new float3(floorPivot.x, floorPivot.y, floorPivot.z);
+                    m.c3 = p3 + (m.c3 - p3) * height;
+                }
+
+                _scratchMatrices[i] = m;
+            }
+        }
+
+        _preparedFrame = Time.frameCount;
+        _preparedRig = rig;
+    }
+
+    private static void ApplyFatToBone(BoneMeta meta, float fat, Vector3 rigForward, ref Vector3 scale, ref Vector3 worldOffset)
+    {
+        // Positive fat (0..1) builds realistic heavy belly, hips, waist, chest, thighs, arms & neck;
+        // Negative fat (-0.5..0) slims the silhouette cleanly.
+        float f = fat;
+        Vector3 s = Vector3.one;
+        switch (meta.Role)
+        {
+            case AnatomicalRole.Hips:
+                s = MakeAnatomicalScale(meta, 1f + 0.34f * f, 1f + 0.42f * f, 1f);
+                worldOffset += rigForward * (0.010f * f);
+                break;
+            case AnatomicalRole.LowerSpine:
+                s = MakeAnatomicalScale(meta, 1f + 0.42f * f, 1f + 0.68f * f, 1f);
+                worldOffset += rigForward * (0.032f * f);
+                break;
+            case AnatomicalRole.MidSpine:
+                s = MakeAnatomicalScale(meta, 1f + 0.38f * f, 1f + 0.56f * f, 1f);
+                worldOffset += rigForward * (0.022f * f);
+                break;
+            case AnatomicalRole.UpperSpine:
+                s = MakeAnatomicalScale(meta, 1f + 0.26f * f, 1f + 0.34f * f, 1f);
+                worldOffset += rigForward * (0.008f * f);
+                break;
+            case AnatomicalRole.Neck:
+                s = MakeAnatomicalScale(meta, 1f + 0.30f * f, 1f + 0.30f * f, 1f);
+                break;
+            case AnatomicalRole.Thigh:
+                s = MakeLimbGirthScale(meta, 1f + 0.36f * f);
+                break;
+            case AnatomicalRole.Calf:
+                s = MakeLimbGirthScale(meta, 1f + 0.20f * f);
+                break;
+            case AnatomicalRole.UpperArmL:
+            case AnatomicalRole.UpperArmR:
+                s = MakeLimbGirthScale(meta, 1f + 0.38f * f);
+                break;
+            case AnatomicalRole.Forearm:
+                s = MakeLimbGirthScale(meta, 1f + 0.22f * f);
+                break;
+            default:
+                return;
+        }
+        scale = new Vector3(scale.x * s.x, scale.y * s.y, scale.z * s.z);
+    }
+
+    /// <summary>True when <paramref name="rig"/> is the rig whose bone matrices RaceMenu injects into Kandra.</summary>
+    public bool IsDrivingRig(KandraRig rig) => rig != null && ReferenceEquals(rig, _cachedRig);
+
+    public float3x4 ComputeFinalBoneMatrix(KandraRig rig, int boneIndex)
+    {
+        if (rig == null || rig.bones == null || boneIndex < 0 || boneIndex >= rig.bones.Length)
+            return new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+
+        PrepareFrameMatrices(rig);
+        return _scratchMatrices[boneIndex];
+    }
+
+    /// <summary>
+    /// Runs right before RigManager.UnlockBuffer uploads _inputBonesArray to the GPU.
+    /// Writes our exact non-propagating affine + floor-anchored height + BodyFat bone matrices into _inputBonesArray!
+    /// </summary>
+    public void InjectScaledBonesIntoKandra(RigManager rigManager)
+    {
+        if (rigManager == null || _cachedRig == null || !HasActiveOverrides) return;
+        if (!rigManager.TryGetMemoryRegionFor(_cachedRig, out var region)) return;
+
+        if (!_rigRefsResolved)
+        {
+            _rigRefsResolved = true;
+            try
+            {
+                _refBonesInFlight = AccessTools.FieldRefAccess<RigManager, uint>("_bonesInFlight");
+                _refReadTransform = AccessTools.FieldRefAccess<RigManager, JobHandle>("_readTransform");
+                _refInputBonesArray = AccessTools.FieldRefAccess<RigManager, NativeArray<Bone>>("_inputBonesArray");
+            }
+            catch { }
+        }
+        if (_refBonesInFlight == null || _refReadTransform == null || _refInputBonesArray == null) return;
+
+        uint inFlight = _refBonesInFlight(rigManager);
+        if (inFlight == 0u) return;
+
+        ref JobHandle handle = ref _refReadTransform(rigManager);
+        handle.Complete();
+
+        var arr = _refInputBonesArray(rigManager);
+        if (!arr.IsCreated) return;
+
+        Transform[] bones = _cachedRig.bones;
+        if (bones == null) return;
+
+        // Force fresh computation against latest posed bones this frame
+        _preparedFrame = -1;
+        PrepareFrameMatrices(_cachedRig);
+
+        int start = (int)region.start;
+        int count = Mathf.Min(bones.Length, (int)region.length);
+        int limit = Mathf.Min(arr.Length, (int)inFlight);
+
+        for (int i = 0; i < count; i++)
+        {
+            int idx = start + i;
+            if (idx < 0 || idx >= limit) break;
+            if (bones[i] == null) continue;
+            arr[idx] = new Bone(_scratchMatrices[i]);
+        }
+    }
+
+    private static float GetAxis(Vector3 v, int axis) => axis == 0 ? v.x : (axis == 1 ? v.y : v.z);
+
+    private static Vector3 MakeAnatomicalScale(BoneMeta meta, float width, float depth, float height)
+    {
+        float x = 1f, y = 1f, z = 1f;
+        SetAxis(ref x, ref y, ref z, meta.WidthAxis, Mathf.Clamp(width, 0.35f, 2.5f));
+        SetAxis(ref x, ref y, ref z, meta.DepthAxis, Mathf.Clamp(depth, 0.35f, 2.5f));
+        SetAxis(ref x, ref y, ref z, meta.HeightAxis, Mathf.Clamp(height, 0.35f, 2.5f));
+        return new Vector3(x, y, z);
+    }
+
+    private static Vector3 MakeLimbGirthScale(BoneMeta meta, float girth)
+    {
+        float g = Mathf.Clamp(girth, 0.35f, 2.5f);
+        float x = meta.LengthAxis == 0 ? 1f : g;
+        float y = meta.LengthAxis == 1 ? 1f : g;
+        float z = meta.LengthAxis == 2 ? 1f : g;
+        return new Vector3(x, y, z);
+    }
+
+    private static void SetAxis(ref float x, ref float y, ref float z, int axis, float val)
+    {
+        if (axis == 0) x = val;
+        else if (axis == 1) y = val;
+        else z = val;
+    }
+}
