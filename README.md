@@ -16,7 +16,7 @@ Full-featured character creation and customization overhaul for **Tainted Grail:
 
 3. **3D Live Sculpting Engine**
    - Real-time GPU vertex sculpting directly on Kandra meshes: **Inflate, Deflate, Smooth, Move, Pinch, Flatten, Mask+, Mask-**.
-   - **X-Axis Symmetry**, **Neck Seam Lock** (pins neck-ring boundary vertices to prevent neck gaps), live smooth normal recalculation, wireframe & mask overlays, `[` / `]` brush sizing, and 50-step **Undo/Redo** (`Ctrl+Z` / `Ctrl+Y`).
+   - **X-Axis Symmetry**, **Neck Seam Lock** (pins neck-ring boundary vertices to prevent neck gaps), live smooth normal recalculation, wireframe & mask overlays, `[` / `]` brush sizing, and 50-step **Undo/Redo** (`Ctrl+Z` / `Ctrl+Shift+Z`).
    - **Wavefront `.OBJ` Head Export & Import**: export your head mesh to `Sculpts/`, refine it in Blender/ZBrush, and re-import it straight back onto your character.
 
 4. **Unlimited Full-Spectrum Colors (HSV + RGB + Hex)**
