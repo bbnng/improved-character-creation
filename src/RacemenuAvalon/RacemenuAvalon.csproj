@@ -18,6 +18,11 @@
     <GameDir Condition="'$(GameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Tainted Grail The Fall of Avalon</GameDir>
     <ManagedDir>$(GameDir)\Fall of Avalon_Data\Managed</ManagedDir>
     <BepInExCoreDir>$(GameDir)\BepInEx\core</BepInExCoreDir>
+    <!-- When the installed game is the IL2CPP build (no Managed\ folder), compile against saved Mono reference copies:
+         Tainted Grail Modding\GameRefs\Mono\{Managed, BepInEx\core} (outside the repo, never committed). -->
+    <MonoRefsDir Condition="'$(MonoRefsDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\GameRefs\Mono</MonoRefsDir>
+    <ManagedDir Condition="!Exists('$(ManagedDir)\TG.Main.dll') And Exists('$(MonoRefsDir)\Managed\TG.Main.dll')">$(MonoRefsDir)\Managed</ManagedDir>
+    <BepInExCoreDir Condition="!Exists('$(BepInExCoreDir)\BepInEx.dll') And Exists('$(MonoRefsDir)\BepInEx\core\BepInEx.dll')">$(MonoRefsDir)\BepInEx\core</BepInExCoreDir>
   </PropertyGroup>
 
   <ItemGroup>
