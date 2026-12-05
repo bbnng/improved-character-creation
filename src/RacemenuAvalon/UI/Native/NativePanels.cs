@@ -232,7 +232,6 @@ public sealed class NativePanels
         {
             bool mod = r.IsModified != null && r.IsModified();
             if (r.Bg != null) r.Bg.color = open ? NativeUIStyle.RowHover : NativeUIStyle.BandBg;
-            if (r.Chev != null) r.Chev.sprite = open ? NativeIcons.ChevronDown : NativeIcons.ChevronRight;
             if (r.Lbl != null)
             {
                 r.Lbl.text = mod ? (r.Name + " *") : r.Name;
@@ -288,11 +287,10 @@ public sealed class NativePanels
                 {
                     if (kvp.Key == keepKey) continue;
                     var r = kvp.Value;
-                    if (r.Drop != null && r.Drop.gameObject.activeSelf)
+                    if (r.Drop != null && r.Anim != null && r.Anim.Expanded)
                     {
-                        for (int c = r.Drop.childCount - 1; c >= 0; c--)
-                            UnityEngine.Object.DestroyImmediate(r.Drop.GetChild(c).gameObject);
-                        r.Drop.gameObject.SetActive(false);
+                        var drop = r.Drop;
+                        r.Anim.SetExpanded(false, true, () => ClearChildren(drop));
                     }
                     ApplyRowVisual(r, false);
                 }
@@ -318,7 +316,7 @@ public sealed class NativePanels
                 hlg.childForceExpandHeight = false;
 
                 var chev = NativeUIStyle.CreateRect("Chev", rowImg.transform).gameObject.AddComponent<Image>();
-                chev.sprite = isOpen ? NativeIcons.ChevronDown : NativeIcons.ChevronRight;
+                chev.sprite = NativeIcons.ChevronRight; // rotated to "down" by the CollapseAnimator
                 chev.color = NativeUIStyle.TextMuted;
                 chev.raycastTarget = false;
                 var chevLe = chev.gameObject.AddComponent<LayoutElement>();
@@ -342,7 +340,7 @@ public sealed class NativePanels
                 dvlg.childControlHeight = true;
                 dvlg.childForceExpandWidth = true;
                 dvlg.childForceExpandHeight = false;
-                dropRt.gameObject.SetActive(isOpen);
+                var dropAnim = CollapseAnimator.Attach(dropRt.gameObject, chev.rectTransform, isOpen);
 
                 var refs = new BoneRowRefs
                 {
@@ -351,6 +349,7 @@ public sealed class NativePanels
                     Chev = chev,
                     Lbl = lbl,
                     Drop = dropRt,
+                    Anim = dropAnim,
                     Populate = populateDrop,
                     Name = displayName,
                     IsModified = isModified
@@ -368,22 +367,18 @@ public sealed class NativePanels
                     if (currentlyOpen)
                     {
                         _expandedBoneKey = "";
-                        for (int c = dropRt.childCount - 1; c >= 0; c--)
-                            UnityEngine.Object.DestroyImmediate(dropRt.GetChild(c).gameObject);
-                        dropRt.gameObject.SetActive(false);
+                        dropAnim.SetExpanded(false, true, () => ClearChildren(dropRt)); // controls destroyed once hidden
                         ApplyRowVisual(refs, false);
                     }
                     else
                     {
                         CloseAllDropdownsExcept(key);
                         _expandedBoneKey = key;
-                        for (int c = dropRt.childCount - 1; c >= 0; c--)
-                            UnityEngine.Object.DestroyImmediate(dropRt.GetChild(c).gameObject);
+                        ClearChildren(dropRt);
                         populateDrop(dropRt);
-                        dropRt.gameObject.SetActive(true);
+                        dropAnim.SetExpanded(true);
                         ApplyRowVisual(refs, true);
                     }
-                    RebuildLayouts(parent);
                 });
             }
 
@@ -638,6 +633,7 @@ public sealed class NativePanels
         public Image Chev;
         public TextMeshProUGUI Lbl;
         public RectTransform Drop;
+        public CollapseAnimator Anim;
         public Action<RectTransform> Populate;
         public string Name;
         public Func<bool> IsModified;
@@ -688,7 +684,7 @@ public sealed class NativePanels
                     Plugin.Colors.ApplyEyeShaderParams(ctx, Plugin.ActiveState.Colors);
                     owner.RefreshVanillaExtension(tabView);
                 },
-                extraLabel: "Glow", extraMin: 0f, extraMax: 5f, extraInitial: cur.Colors.EyeEmissive,
+                extraLabel: "Glow", extraMin: 0f, extraMax: Engines.ColorOverrideEngine.MaxEyeGlow, extraInitial: cur.Colors.EyeEmissive,
                 presetSwatches: Plugin.Colors.GetVanillaEyePresets());
         }, height: 30f);
         if (chipBtn != null)
@@ -878,6 +874,15 @@ public sealed class NativePanels
                     AddSliderById("brow_width");
                     AddSliderById("brow_arch");
                     AddSliderById("brow_tilt");
+                    AddFaceSubHeader("Brow Soft Tissue");
+                    {
+                        // 0..100%: 0 = only the eyebrow hair moves, 100% = the skin under it moves fully (default 50%)
+                        string bsfId = FaceMorphEngine.BrowSkinFollowId;
+                        float curF = FaceMorphEngine.BrowSkinFollowFromStored(Plugin.FaceMorphs.GetSlider(curState, bsfId));
+                        NativeUIStyle.CreateSliderRow(slidersContainer, "Brow Skin Follow", 0f, 1f, curF, 0.5f,
+                            v => Plugin.FaceMorphs.SetSlider(ctx, Plugin.ActiveState, bsfId, FaceMorphEngine.BrowSkinFollowToStored(v)),
+                            displayAsPercentInt: true);
+                    }
                     break;
 
                 case FaceSliderCategory.Eyes:
@@ -963,7 +968,6 @@ public sealed class NativePanels
                 _faceTabIndex = captured;
                 foreach (var rb in regionButtons)
                     rb.txt.color = rb.idx == _faceTabIndex ? NativeUIStyle.TextSelected : NativeUIStyle.TextMuted;
-                owner.ViewportCam.FramePreset(faceCloseUp: true);
                 PopulateSliders();
             }, 13f, active: _faceTabIndex == captured);
             regionButtons.Add((captured, btn.GetComponent<TextMeshProUGUI>()));
@@ -1670,7 +1674,7 @@ public sealed class NativePanels
 
         NativeUIStyle.CreateSectionHeader(host, "Brush Settings");
         NativeUIStyle.CreateSliderRow(host, "Brush Radius", 0.005f, 0.20f, sc.BrushRadius, 0.035f, v => sc.BrushRadius = v, false, "F3");
-        NativeUIStyle.CreateSliderRow(host, "Brush Strength", 0.001f, 0.04f, sc.BrushStrength, 0.008f, v => sc.BrushStrength = v, false, "F3");
+        NativeUIStyle.CreateSliderRow(host, "Brush Strength", 0.001f, 0.04f, sc.BrushStrength, Engines.SculptEngine.DefaultBrushStrength(sc.ActiveBrush), v => sc.BrushStrength = v, false, "F3");
 
         NativeUIStyle.CreateCycleRow(host, "X-Axis Symmetry", new[] { "Off", "On" }, sc.SymmetryX ? 1 : 0, i => sc.SymmetryX = i == 1);
         NativeUIStyle.CreateCycleRow(host, "Lock Neck Seam", new[] { "Off", "On" }, sc.LockNeckSeam ? 1 : 0, i => sc.LockNeckSeam = i == 1);
@@ -1852,6 +1856,13 @@ public sealed class NativePanels
     // HELPERS
     // =========================================================================
     private float GetMorphLimit() => _extendedRange ? Mathf.Max(1f, Plugin.SliderMultiplier.Value) : 1f;
+
+    private static void ClearChildren(RectTransform rt)
+    {
+        if (rt == null) return;
+        for (int c = rt.childCount - 1; c >= 0; c--)
+            UnityEngine.Object.DestroyImmediate(rt.GetChild(c).gameObject);
+    }
 
     private static RectTransform CreateSubContainer(Transform parent, string name)
     {

@@ -27,6 +27,9 @@ public sealed class ColorOverrideEngine
     private static readonly int EyeIrisEmissionId = Shader.PropertyToID("_Iris_Emission_Intensity");
     private static readonly int EmissiveColorId = Shader.PropertyToID("_EmissiveColor");
     private static readonly int EmissiveIntensityId = Shader.PropertyToID("_EmissiveIntensity");
+    // The game's eye Shader Graph has no _EmissiveColor: its glow is (iris mask) * _EmissionColor * _Iris_Emission_Intensity,
+    // and _EmissionColor is white by default -> the glow ignored the chosen colour and blew out to white/blue.
+    private static readonly int EyeEmissionColorId = Shader.PropertyToID("_EmissionColor");
 
     private readonly Dictionary<int, Texture2D> _cleanedIrisTextures = new Dictionary<int, Texture2D>();
     private readonly HashSet<int> _cleanedIrisResultIds = new HashSet<int>();
@@ -41,8 +44,9 @@ public sealed class ColorOverrideEngine
         public float IrisEmission;
         public Color EmissiveColor;
         public float EmissiveIntensity;
+        public Color EmissionColor;
         public Material Mat;
-        public bool HasIrisTint, HasIrisTiling, HasPupilSize, HasLimbalSize, HasLimbalIntensity, HasIrisEmission, HasEmissiveColor, HasEmissiveIntensity;
+        public bool HasIrisTint, HasIrisTiling, HasPupilSize, HasLimbalSize, HasLimbalIntensity, HasIrisEmission, HasEmissiveColor, HasEmissiveIntensity, HasEmissionColor;
     }
 
     private readonly Dictionary<int, EyeShaderBaseline> _eyeBaselines = new Dictionary<int, EyeShaderBaseline>();
@@ -500,7 +504,8 @@ public sealed class ColorOverrideEngine
             HasLimbalIntensity = mat.HasProperty(EyeLimbalIntensityId),
             HasIrisEmission = mat.HasProperty(EyeIrisEmissionId),
             HasEmissiveColor = mat.HasProperty(EmissiveColorId),
-            HasEmissiveIntensity = mat.HasProperty(EmissiveIntensityId)
+            HasEmissiveIntensity = mat.HasProperty(EmissiveIntensityId),
+            HasEmissionColor = mat.HasProperty(EyeEmissionColorId)
         };
         b.IrisTint = b.HasIrisTint ? mat.GetColor(EyeIrisTintId) : Color.white;
         b.IrisTiling = b.HasIrisTiling ? mat.GetFloat(EyeIrisTilingId) : 3.88f;
@@ -510,6 +515,7 @@ public sealed class ColorOverrideEngine
         b.IrisEmission = b.HasIrisEmission ? mat.GetFloat(EyeIrisEmissionId) : 1.0f;
         b.EmissiveColor = b.HasEmissiveColor ? mat.GetColor(EmissiveColorId) : Color.black;
         b.EmissiveIntensity = b.HasEmissiveIntensity ? mat.GetFloat(EmissiveIntensityId) : 0f;
+        b.EmissionColor = b.HasEmissionColor ? mat.GetColor(EyeEmissionColorId) : Color.white;
         _eyeBaselines[id] = b;
         return b;
     }
@@ -800,9 +806,16 @@ public sealed class ColorOverrideEngine
     }
 
     /// <summary>Custom iris tint + glow on one eye material (also used for vanilla re-spawns and HeroRenderer previews).</summary>
+    /// <summary>
+    /// Temporary cap: above this the eye shader's glow (iris texture * intensity, ignores the tint) washes out to
+    /// white/blue instead of the picked colour. Also clamps older presets saved with a higher value.
+    /// </summary>
+    public const float MaxEyeGlow = 1.81f;
+
     public void ApplyEyeColorToMaterial(Material mat, Color irisColor, float emissive)
     {
         if (mat == null) return;
+        emissive = Mathf.Min(emissive, MaxEyeGlow);
         var b = GetOrCaptureEyeBaseline(mat);
         if (mat.HasProperty(EyeIrisTintId))
             mat.SetColor(EyeIrisTintId, irisColor);
@@ -813,6 +826,19 @@ public sealed class ColorOverrideEngine
             mat.SetColor(EmissiveColorId, glow ? irisColor * emissive : b.EmissiveColor);
         if (b.HasEmissiveIntensity)
             mat.SetFloat(EmissiveIntensityId, glow ? emissive : b.EmissiveIntensity);
+        if (b.HasEmissionColor)
+            mat.SetColor(EyeEmissionColorId, glow ? GlowHue(irisColor) : b.EmissionColor);
+    }
+
+    /// <summary>
+    /// The picked colour at full brightness (max channel = 1, hue + saturation kept), so the Glow slider alone controls
+    /// brightness and bright glows stay the chosen colour instead of washing out to white under HDR tonemapping.
+    /// </summary>
+    private static Color GlowHue(Color c)
+    {
+        float m = Mathf.Max(c.r, Mathf.Max(c.g, c.b));
+        if (m < 1e-3f) return Color.black;
+        return new Color(c.r / m, c.g / m, c.b / m, 1f);
     }
 
     /// <summary>
@@ -836,6 +862,7 @@ public sealed class ColorOverrideEngine
             if (b.HasIrisEmission) mat.SetFloat(EyeIrisEmissionId, b.IrisEmission);
             if (b.HasEmissiveColor) mat.SetColor(EmissiveColorId, b.EmissiveColor);
             if (b.HasEmissiveIntensity) mat.SetFloat(EmissiveIntensityId, b.EmissiveIntensity);
+            if (b.HasEmissionColor) mat.SetColor(EyeEmissionColorId, b.EmissionColor);
         }
     }
 

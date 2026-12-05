@@ -43,10 +43,12 @@ public sealed class NativeRaceMenuHost
     public bool IsBrushPickerOpen => _brushPickerOpen;
     public bool SuppressNextPresetRefresh { get; set; }
     public bool IsVanillaFaceResetting { get; set; }
-    public bool ShouldHideGameCursor => IsAttached && IsActiveSculptMode && !_brushPickerOpen && !ViewportCam.IsZBrushNavigating && _appHasFocus;
+    public bool ShouldHideGameCursor => IsAttached && IsActiveSculptMode && !_brushPickerOpen && !ViewportCam.IsZBrushNavigating && _appHasFocus &&
+                                        !MiddleMouseAutoScroll.IsScrolling;
     public NativeColorPopover ColorPopover { get; } = new NativeColorPopover();
     public GeneralUndoHistory GeneralUndo { get; } = new GeneralUndoHistory();
     public ViewportCameraController ViewportCam { get; } = new ViewportCameraController();
+    private readonly MiddleMouseAutoScroll _menuAutoScroll = new MiddleMouseAutoScroll();
     public RectTransform LeftColumnAnchor => _customContentHost != null && _customContentHost.gameObject.activeInHierarchy
         ? _customContentHost
         : (_creatorView != null ? _creatorView.ContentHost as RectTransform : null);
@@ -81,11 +83,13 @@ public sealed class NativeRaceMenuHost
     private bool _sculptOverlayHadMesh;
     private RectTransform _brushCursorLayerRt;
     private RectTransform _brushCursorRt;
-    private Image _brushCursorImg;
+    private BrushRingGraphic _brushCursorImg;
     private RectTransform _brushCenterDotRt;
     private Image _brushCenterDotImg;
     private RectTransform _brushSymRingRt;
-    private Image _brushSymRingImg;
+    private BrushRingGraphic _brushSymRingImg;
+    private Vector3 _brushRingNormal, _brushSymRingNormal;
+    private bool _brushRingNormalValid, _brushSymRingNormalValid;
     private RectTransform _brushSymDotRt;
     private Image _brushSymDotImg;
     private GameObject _sculptModeBannerGo;
@@ -664,7 +668,7 @@ public sealed class NativeRaceMenuHost
         if (isSculpt)
         {
             Plugin.Sculpt.BindTarget(Plugin.Target);
-            ViewportCam.FramePreset(faceCloseUp: true);
+            // Keep the current zoom/pan when entering Sculpt (user controls framing; R resets).
         }
 
         RebuildCustomTabContent(saveScrollFirst: !tabChanged);
@@ -1227,6 +1231,64 @@ public sealed class NativeRaceMenuHost
             RebuildCustomTabContent(saveScrollFirst: true);
     }
 
+    /// <summary>
+    /// Projects the brush circle (world radius, lying in the surface tangent plane) to screen and sets the ring's
+    /// ellipse axes. The normal is smoothed over time so the ring glides instead of snapping between triangles.
+    /// Cost: 3 WorldToScreenPoint calls + a 2x2 eigen solve per ring per frame.
+    /// </summary>
+    private bool TryLayRingOnSurface(BrushRingGraphic ring, Engines.SculptEngine sc, bool mirror, Vector2 centerLocal, float sf,
+        ref Vector3 smoothedNormal, ref bool smoothedValid)
+    {
+        var cam = Plugin.Target.ActiveCamera ?? Camera.main;
+        if (cam == null || !sc.TryGetBrushSurfaceFrame(mirror, out Vector3 cw, out Vector3 nTarget))
+        {
+            smoothedValid = false;
+            return false;
+        }
+
+        nTarget.Normalize();
+        if (!smoothedValid || Vector3.Dot(smoothedNormal, nTarget) < 0.2f)
+            smoothedNormal = nTarget; // first frame or big jump (new feature): snap
+        else
+            smoothedNormal = Vector3.Slerp(smoothedNormal, nTarget, 1f - Mathf.Exp(-Time.unscaledDeltaTime * 28f)).normalized;
+        smoothedValid = true;
+        Vector3 n = smoothedNormal;
+
+        Vector3 t1 = Vector3.Cross(n, Mathf.Abs(n.y) < 0.95f ? Vector3.up : Vector3.right).normalized;
+        Vector3 t2 = Vector3.Cross(n, t1);
+        float r = sc.BrushRadius;
+
+        Vector3 s0 = cam.WorldToScreenPoint(cw);
+        Vector3 s1 = cam.WorldToScreenPoint(cw + t1 * r);
+        Vector3 s2 = cam.WorldToScreenPoint(cw + t2 * r);
+        if (s0.z <= 0.01f || s1.z <= 0.01f || s2.z <= 0.01f) return false;
+
+        // Conjugate semi-diameters in UI units -> principal axes (eigen-decomposition of M * M^T).
+        float inv = 1f / sf;
+        Vector2 u = new Vector2(s1.x - s0.x, s1.y - s0.y) * inv;
+        Vector2 v = new Vector2(s2.x - s0.x, s2.y - s0.y) * inv;
+        float a = u.x * u.x + v.x * v.x;
+        float b = u.x * u.y + v.x * v.y;
+        float c = u.y * u.y + v.y * v.y;
+        float half = (a + c) * 0.5f;
+        float disc = Mathf.Sqrt(Mathf.Max(0f, (a - c) * (a - c) * 0.25f + b * b));
+        float major = Mathf.Sqrt(Mathf.Max(0f, half + disc));
+        float minor = Mathf.Sqrt(Mathf.Max(0f, half - disc));
+        if (major < 1e-3f) return false;
+
+        // Same on-screen size limits as the flat ring; keep a sliver visible at grazing angles.
+        float maxR = 340f * inv, minR = 8f * inv;
+        float k = major > maxR ? maxR / major : (major < minR ? minR / major : 1f);
+        major *= k;
+        minor = Mathf.Max(minor * k, major * 0.12f);
+
+        float ang = 0.5f * Mathf.Atan2(2f * b, a - c);
+        Vector2 dirMajor = new Vector2(Mathf.Cos(ang), Mathf.Sin(ang));
+        Vector2 dirMinor = new Vector2(-dirMajor.y, dirMajor.x);
+        ring.SetAxes(dirMajor * major, dirMinor * minor);
+        return true;
+    }
+
     private void HideBrushCursorImages()
     {
         if (_brushCursorRt != null) _brushCursorRt.gameObject.SetActive(false);
@@ -1279,19 +1341,18 @@ public sealed class NativeRaceMenuHost
         curCanvas.overrideSorting = false;
         _brushCursorLayerRt = cursorLayer;
 
-        Image MakeRingImg(string name, Vector2 size, Color col)
+        BrushRingGraphic MakeRingImg(string name, Vector2 size, Color col)
         {
             var rt = NativeUIStyle.CreateRect(name, cursorLayer);
             rt.anchorMin = new Vector2(0.5f, 0.5f);
             rt.anchorMax = new Vector2(0.5f, 0.5f);
             rt.pivot = new Vector2(0.5f, 0.5f);
             rt.sizeDelta = size;
-            var img = rt.gameObject.AddComponent<Image>();
-            img.sprite = NativeIcons.BrushRing;
-            img.color = col;
-            img.raycastTarget = false;
+            var ring = rt.gameObject.AddComponent<BrushRingGraphic>();
+            ring.color = col;
+            ring.raycastTarget = false;
             rt.gameObject.SetActive(false);
-            return img;
+            return ring;
         }
 
         Image MakeDotImg(string name, Color col)
@@ -1694,8 +1755,16 @@ public sealed class NativeRaceMenuHost
         {
             if (!IsActiveSculptMode)
                 sc.UpdateSkinnedWorldMesh();
-            _sculptOverlayHadMesh = true;
-            _sculptOverlay.RefreshOverlay();
+            if (!_sculptOverlayHadMesh)
+            {
+                _sculptOverlayHadMesh = true;
+                _sculptOverlay.RefreshOverlay();
+            }
+            else
+            {
+                // Rebuild only when the camera, skinned geometry, mask, or toggles actually changed.
+                _sculptOverlay.RefreshOverlayIfChanged(sc);
+            }
         }
         else if (_sculptOverlayHadMesh)
         {
@@ -1746,7 +1815,7 @@ public sealed class NativeRaceMenuHost
             UnityEngine.Cursor.visible = false;
         }
 
-        if (_brushPickerOpen)
+        if (_brushPickerOpen || MiddleMouseAutoScroll.IsScrolling)
         {
             HideBrushCursorImages();
             if (_brushSizeReadoutRt != null) _brushSizeReadoutRt.gameObject.SetActive(false);
@@ -1761,7 +1830,6 @@ public sealed class NativeRaceMenuHost
             float radiusPx = sc.ComputeScreenBrushRadiusPx();
             float sf = _parentCanvas != null && _parentCanvas.scaleFactor > 0.01f ? _parentCanvas.scaleFactor : 1f;
             float radiusUi = Mathf.Clamp(radiusPx / sf, 8f, 340f);
-            float diameterUi = radiusUi * 2f;
 
             Color ringCol;
             if (ViewportCam.IsResizingBrush)
@@ -1778,8 +1846,10 @@ public sealed class NativeRaceMenuHost
             // Ultra-fast Image transform update (0.001ms, zero Canvas vertex rebuilds, crisp 512x512 mipmapped sprite!)
             _brushCursorRt.gameObject.SetActive(true);
             _brushCursorRt.anchoredPosition = localPt;
-            _brushCursorRt.sizeDelta = new Vector2(diameterUi, diameterUi);
             _brushCursorImg.color = ringCol;
+            // ZBrush-style: lay the ring flat on the surface under the cursor (ellipse), flat circle off-mesh.
+            if (!TryLayRingOnSurface(_brushCursorImg, sc, mirror: false, localPt, sf, ref _brushRingNormal, ref _brushRingNormalValid))
+                _brushCursorImg.SetCircle(radiusUi);
 
             _brushCenterDotRt.gameObject.SetActive(true);
             _brushCenterDotRt.anchoredPosition = localPt;
@@ -1790,15 +1860,23 @@ public sealed class NativeRaceMenuHost
             {
                 _brushSymRingRt.gameObject.SetActive(true);
                 _brushSymRingRt.anchoredPosition = symLocal;
-                _brushSymRingRt.sizeDelta = new Vector2(diameterUi, diameterUi);
+                _brushSymRingImg.color = ringCol;
+                if (!TryLayRingOnSurface(_brushSymRingImg, sc, mirror: true, symLocal, sf, ref _brushSymRingNormal, ref _brushSymRingNormalValid))
+                    _brushSymRingImg.SetCircle(radiusUi);
 
                 _brushSymDotRt.gameObject.SetActive(true);
                 _brushSymDotRt.anchoredPosition = symLocal;
+                _brushSymDotImg.color = ringCol;
+
+                // Overlapping symmetry rings fuse into one outline
+                _brushCursorImg.SetOther(symLocal - localPt, _brushSymRingImg.AxisA, _brushSymRingImg.AxisB);
+                _brushSymRingImg.SetOther(localPt - symLocal, _brushCursorImg.AxisA, _brushCursorImg.AxisB);
             }
             else
             {
                 _brushSymRingRt.gameObject.SetActive(false);
                 _brushSymDotRt.gameObject.SetActive(false);
+                _brushCursorImg.ClearOther();
             }
 
             if (_brushSizeReadoutRt != null)
@@ -1961,6 +2039,7 @@ public sealed class NativeRaceMenuHost
             }
         }
 
+        _menuAutoScroll.Update(); // before the camera: a middle press over a menu scrolls it instead of panning
         ViewportCam.Update(this);
         UpdateBodyPromptClipping();
         UpdateSculptModeHud();

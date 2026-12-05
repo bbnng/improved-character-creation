@@ -172,6 +172,11 @@ public sealed unsafe class BodyMorphEngine
         public float[] LegWeightR;
         public bool[] VertDirty;
         public bool HasUploadedNonZero;
+        public bool BodyHasMorph;       // body sliders produced a non-zero MorphDeltas on the last ApplyAll
+
+        // Face-slider deltas on the body mesh's own skull (in TG the back / top of the head is BODY geometry; the head mesh
+        // is only the face + front of the skull). Mesh-local, owned and kept current by FaceMorphEngine; null = none.
+        public Vector3[] HeadDeltas;
     }
 
     private readonly List<MorphableMesh> _meshes = new List<MorphableMesh>();
@@ -279,7 +284,93 @@ public sealed unsafe class BodyMorphEngine
             return Vector3.zero;
         if (mm.MorphDeltas == null || vertIdx < 0 || vertIdx >= mm.VertCount)
             return Vector3.zero;
-        return mm.MorphDeltas[vertIdx];
+        Vector3 d = mm.MorphDeltas[vertIdx];
+        if (mm.HeadDeltas != null && mm.HeadDeltas.Length == mm.VertCount) d += mm.HeadDeltas[vertIdx];
+        return d;
+    }
+
+    /// <summary>
+    /// The body skin mesh that carries the back / top of the skull, in its own bind space, so FaceMorphEngine can evaluate
+    /// the face sliders' skull fields on it (otherwise Cranium / Forehead / Temple split the head along the face/body seam).
+    /// </summary>
+    public bool TryGetSkullHost(TargetContext ctx, out string meshName, out Vector3[] basePositions, out Vector3[] baseNormals,
+        out float3x4[] bindPoses, out ushort[] usedBones, out int boneCount)
+    {
+        meshName = null; basePositions = null; baseNormals = null; bindPoses = null; usedBones = null; boneCount = 0;
+        if (ctx == null || !ctx.IsValid || !EnsureBound(ctx)) return false;
+        var mm = _refMesh;
+        if (mm == null || mm.Mesh == null || mm.BasePositions == null || mm.BindPoses == null || mm.UsedBones == null) return false;
+        meshName = mm.Mesh.Name;
+        basePositions = mm.BasePositions;
+        baseNormals = mm.BaseNormals;
+        bindPoses = mm.BindPoses;
+        usedBones = mm.UsedBones;
+        boneCount = Mathf.Min(mm.BoneCount, Mathf.Min(mm.BindPoses.Length, mm.UsedBones.Length));
+        return true;
+    }
+
+    /// <summary>
+    /// Sets the face-slider skull deltas (mesh-local, one per vertex, null = none) of a body mesh and re-uploads it composed
+    /// with the current body-slider morph and any body sculpt. The array is kept by reference: the caller updates it in place
+    /// and calls this again whenever it changed.
+    /// </summary>
+    public void SetHeadDeltas(string meshName, Vector3[] deltas)
+    {
+        if (string.IsNullOrEmpty(meshName) || !_byName.TryGetValue(meshName, out var mm) || mm.Mesh == null) return;
+        if (deltas != null && deltas.Length != mm.VertCount) deltas = null;
+        if (deltas == null && mm.HeadDeltas == null) return;
+        mm.HeadDeltas = deltas;
+        ComposeAndUpload(mm, mm.BodyHasMorph);
+    }
+
+    /// <summary>Final = base + body-slider morph + face skull deltas + body sculpt; normals rebuilt around moved vertices.</summary>
+    private void ComposeAndUpload(MorphableMesh mm, bool bodyHasMorph)
+    {
+        int vc = mm.VertCount;
+        Vector3[] sculptDeltas = Plugin.Sculpt?.GetBodySculptDeltas(mm.Mesh.Name);
+        bool hasSculpt = sculptDeltas != null && sculptDeltas.Length == vc;
+        Vector3[] head = mm.HeadDeltas;
+        bool hasHead = head != null && head.Length == vc;
+
+        bool sculptNonZero = false, headNonZero = false;
+        for (int i = 0; i < vc; i++)
+        {
+            Vector3 d = mm.MorphDeltas[i];
+            bool dirty = d.x != 0f || d.y != 0f || d.z != 0f;
+            if (hasHead)
+            {
+                Vector3 hd = head[i];
+                if (hd.sqrMagnitude > 1e-14f)
+                {
+                    d += hd;
+                    dirty = true;
+                    headNonZero = true;
+                }
+            }
+            if (hasSculpt)
+            {
+                Vector3 sd = sculptDeltas[i];
+                if (sd.sqrMagnitude > 1e-10f)
+                {
+                    d += sd;
+                    dirty = true;
+                    sculptNonZero = true;
+                }
+            }
+            mm.VertDirty[i] = dirty;
+            mm.FinalPositions[i] = mm.BasePositions[i] + d;
+        }
+
+        Array.Copy(mm.BaseNormals, mm.FinalNormals, vc);
+        bool any = bodyHasMorph || headNonZero || sculptNonZero;
+        if (any)
+            RecalculateDirtyNormals(mm);
+
+        KandraGpu.Upload(mm.Mesh, mm.FinalPositions, mm.FinalNormals, mm.BaseTangents, vc, !any, "BodyMorph");
+        mm.BodyHasMorph = bodyHasMorph;
+        mm.HasUploadedNonZero = bodyHasMorph || headNonZero;
+        if (mm.HasUploadedNonZero)
+            _sessionTouched[mm.Mesh.Name] = mm;
     }
 
     public void ApplyAll(TargetContext ctx, RaceMenuState state)
@@ -319,9 +410,6 @@ public sealed unsafe class BodyMorphEngine
         {
             var mm = _meshes[mIdx];
             if (mm.Mesh == null || mm.VertCount <= 0) continue;
-
-            Vector3[] sculptDeltas = Plugin.Sculpt?.GetBodySculptDeltas(mm.Mesh.Name);
-            bool hasSculpt = sculptDeltas != null && sculptDeltas.Length == mm.VertCount;
 
             if (!anyActive && !mm.HasUploadedNonZero)
                 continue;
@@ -383,33 +471,8 @@ public sealed unsafe class BodyMorphEngine
                 }
             }
 
-            // Compose with any active SculptEngine body neck deltas so neck sculpting & body morphs coexist cleanly!
-            bool sculptNonZero = false;
-            for (int i = 0; i < vc; i++)
-            {
-                Vector3 d = mm.MorphDeltas[i];
-                if (hasSculpt)
-                {
-                    Vector3 sd = sculptDeltas[i];
-                    if (sd.sqrMagnitude > 1e-10f)
-                    {
-                        d += sd;
-                        mm.VertDirty[i] = true;
-                        sculptNonZero = true;
-                    }
-                }
-                mm.FinalPositions[i] = mm.BasePositions[i] + d;
-            }
-
-            Array.Copy(mm.BaseNormals, mm.FinalNormals, vc);
-            if (meshHasMorph || sculptNonZero)
-                RecalculateDirtyNormals(mm);
-
-            bool pristine = !meshHasMorph && !sculptNonZero;
-            KandraGpu.Upload(mm.Mesh, mm.FinalPositions, mm.FinalNormals, mm.BaseTangents, vc, pristine, "BodyMorph");
-            mm.HasUploadedNonZero = meshHasMorph;
-            if (meshHasMorph)
-                _sessionTouched[mm.Mesh.Name] = mm;
+            // Compose with the face sliders' skull deltas and any SculptEngine body/neck deltas so everything coexists cleanly
+            ComposeAndUpload(mm, meshHasMorph);
         }
     }
 

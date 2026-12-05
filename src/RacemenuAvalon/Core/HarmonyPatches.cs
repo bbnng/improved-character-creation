@@ -109,6 +109,12 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(BodyFeatures), nameof(BodyFeatures.AddHairFeature), new[] { typeof(HairController) }),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(BodyFeatures_AddHairFeature_Postfix)));
 
+        // 10b. Keep the creator camera's zoom across tab switches: kill vanilla's per-tab camera tween once our controller owns the camera
+        TryPatch(harmony,
+            AccessTools.Method(typeof(Awaken.TG.Main.UI.RawImageRendering.VHeroRenderer), nameof(Awaken.TG.Main.UI.RawImageRendering.VHeroRenderer.SetViewTarget),
+                new[] { typeof(Awaken.TG.Main.UI.RawImageRendering.HeroRenderer.Target), typeof(bool) }),
+            postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(VHeroRenderer_SetViewTarget_Postfix)));
+
         // 11. Hide Fall of Avalon's custom OS cursor cleanly during Active Sculpt Mode (game's ProcessEndFrame otherwise forces Cursor.visible=true every frame!)
         var cursorType = AccessTools.TypeByName("Awaken.TG.Main.UI.Cursors.Cursor");
         if (cursorType != null)
@@ -168,6 +174,20 @@ internal static class HarmonyPatches
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SetBodyTattooIndex_Prefix)));
 
         Plugin.Log.LogInfo("[Harmony] RaceMenu Avalon hooks installed.");
+    }
+
+    private static void VHeroRenderer_SetViewTarget_Postfix(Awaken.TG.Main.UI.RawImageRendering.VHeroRenderer __instance)
+    {
+        try
+        {
+            var cam = Plugin.NativeUI?.ViewportCam;
+            if (cam != null && cam.OwnsCamera(__instance))
+                cam.SuppressVanillaCameraMove();
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Camera] SetViewTarget suppress failed: {ex.Message}");
+        }
     }
 
     private static void TryPatch(Harmony harmony, MethodBase target, HarmonyMethod prefix = null, HarmonyMethod postfix = null)
@@ -721,6 +741,8 @@ internal static class HarmonyPatches
     {
         try
         {
+            // Menu middle-mouse autoscroll owns the pointer (up/down arrow cursor) until the button is released
+            if (UI.Native.MiddleMouseAutoScroll.IsScrolling) return false;
             if (Plugin.NativeUI != null && Plugin.NativeUI.ShouldHideGameCursor)
             {
                 UnityEngine.Cursor.lockState = CursorLockMode.None;

@@ -15,7 +15,7 @@ namespace RacemenuAvalon.UI.Native;
 
 /// <summary>
 /// Universal viewport camera controls + ZBrush Active Sculpt Mode navigation:
-/// - Standard Mode (all tabs): Scroll Zoom, LMB/RMB Rotate, MMB Pan, Shift Face/Body, R Reset.
+/// - Standard Mode (all tabs): Scroll Zoom, LMB/RMB Rotate, MMB Pan, R Reset.
 /// - Active Sculpt Mode (Tab on Sculpt tab):
 ///     * LMB: Sculpt only (never rotates!). Shift+LMB: Quick Smooth.
 ///     * RMB drag: Rotate character.
@@ -81,8 +81,6 @@ public sealed class ViewportCameraController
     private float _snappedYaw;
 
     // Substance Painter-style light rotation (hold Shift first -> press/hold RMB + drag)
-    private bool _shiftPressedStandalone;
-    private bool _shiftUsedForChord;
     private float _lightYaw;
     private Vector3 _lightPivot;
     private bool _lightsCaptured;
@@ -104,6 +102,10 @@ public sealed class ViewportCameraController
     private static FieldInfo _fViewTargets;
     private static FieldInfo _fRotatable;
     private static FieldInfo _fCameraSequence;
+    private static FieldInfo _fShadowSettings;
+    private static FieldInfo _fMaxShadowDistance;
+    private static MethodInfo _mMaxShadowGet;
+    private float _shadowDistBody = -1f, _shadowDistHead = -1f, _lastShadowDist = -1f;
     private static MethodInfo _mViewTargetsGet;
 
     private static readonly List<RaycastResult> RaycastScratch = new List<RaycastResult>(16);
@@ -151,6 +153,7 @@ public sealed class ViewportCameraController
         _creatorView = null;
         _canvas = null;
         _vHeroRenderer = null;
+        _shadowDistBody = _shadowDistHead = _lastShadowDist = -1f;
         _camTransform = null;
         _bodyTarget = null;
         _headTarget = null;
@@ -161,8 +164,6 @@ public sealed class ViewportCameraController
         _draggingLight = false;
         _draggingPan = false;
         _snapActive = false;
-        _shiftPressedStandalone = false;
-        _shiftUsedForChord = false;
         _sculptRmbMode = SculptRmbMode.None;
     }
 
@@ -175,17 +176,31 @@ public sealed class ViewportCameraController
         _draggingLight = false;
         _draggingPan = false;
         _snapActive = false;
-        _shiftPressedStandalone = false;
-        _shiftUsedForChord = false;
         if (_standardLegend != null) _standardLegend.SetActive(!sculptMode);
         if (_sculptLegend != null) _sculptLegend.SetActive(sculptMode);
     }
 
     public void OnVanillaTabFramed(HeroRenderer.Target target)
     {
+        if (!EnsureBound()) return;
+        // Once our controller owns the camera, switching tabs keeps the user's zoom/pan exactly where it was.
+        // Only the very first framing (creator just opened) follows the tab's preset.
+        if (_manualActive)
+        {
+            KillVanillaTween();
+            return;
+        }
         bool headFrame = target == HeroRenderer.Target.CCHead || target == HeroRenderer.Target.Head;
         FramePreset(faceCloseUp: headFrame);
     }
+
+    /// <summary>True when this controller drives the creator camera, so vanilla tab tweens must not move it.</summary>
+    public bool OwnsCamera(VHeroRenderer renderer) =>
+        renderer != null && _manualActive && ReferenceEquals(renderer, _vHeroRenderer) &&
+        _creator != null && !_creator.HasBeenDiscarded;
+
+    /// <summary>Called right after vanilla VHeroRenderer.SetViewTarget queued its camera tween (before it ever updates).</summary>
+    public void SuppressVanillaCameraMove() => KillVanillaTween();
 
     public void FramePreset(bool faceCloseUp)
     {
@@ -255,42 +270,6 @@ public sealed class ViewportCameraController
 
         if (!typing && !popoverOpen)
         {
-            // Standard Mode Shift tap toggles Face/Body on KeyUp ONLY if Shift wasn't used in a chord (Shift+RMB light orbit / RMB+Shift view snap)
-            if (!activeSculpt)
-            {
-                if (Input.GetKeyDown(KeyCode.LeftShift) || Input.GetKeyDown(KeyCode.RightShift))
-                {
-                    if (_draggingRotate || _draggingLight)
-                    {
-                        _shiftUsedForChord = true;
-                    }
-                    else
-                    {
-                        _shiftPressedStandalone = true;
-                        _shiftUsedForChord = false;
-                    }
-                }
-                if ((Input.GetKeyUp(KeyCode.LeftShift) || Input.GetKeyUp(KeyCode.RightShift)) &&
-                    !Input.GetKey(KeyCode.LeftShift) && !Input.GetKey(KeyCode.RightShift))
-                {
-                    if (_shiftPressedStandalone && !_shiftUsedForChord)
-                    {
-                        SyncFromCurrentCameraIfNeeded();
-                        _manualActive = true;
-                        _targetZoomT = _targetZoomT > 0.55f ? 0.0f : 1.0f;
-                        _targetPan = Vector2.zero;
-                        KillVanillaTween();
-                    }
-                    _shiftPressedStandalone = false;
-                    _shiftUsedForChord = false;
-                }
-            }
-            else
-            {
-                _shiftPressedStandalone = false;
-                _shiftUsedForChord = false;
-            }
-
             if (Input.GetKeyDown(KeyCode.R))
             {
                 ResetCamera();
@@ -346,7 +325,7 @@ public sealed class ViewportCameraController
         }
 
         // MMB pan bonus
-        if (Input.GetMouseButtonDown(2))
+        if (Input.GetMouseButtonDown(2) && !MiddleMouseAutoScroll.OwnsMiddleMouse)
         {
             SyncFromCurrentCameraIfNeeded();
             KillVanillaTween();
@@ -485,7 +464,6 @@ public sealed class ViewportCameraController
                 if (shiftHeld)
                 {
                     // Substance Painter gesture: Shift held FIRST -> then press & drag RMB to rotate studio lights!
-                    _shiftUsedForChord = true;
                     _draggingLight = true;
                     _draggingRotate = false;
                     _draggingRotateWithRmb = false;
@@ -510,7 +488,7 @@ public sealed class ViewportCameraController
                     _rawYaw = NormalizeAngle(_rotatable.transform.localEulerAngles.y);
             }
 
-            if (Input.GetMouseButtonDown(2))
+            if (Input.GetMouseButtonDown(2) && !MiddleMouseAutoScroll.OwnsMiddleMouse)
             {
                 SyncFromCurrentCameraIfNeeded();
                 KillVanillaTween();
@@ -552,7 +530,6 @@ public sealed class ViewportCameraController
             _lastMouse = Input.mousePosition;
             if (_draggingRotateWithRmb)
             {
-                if (shiftHeld) _shiftUsedForChord = true;
                 UpdateCharacterRotateWithShiftSnap(delta.x, shiftHeld, sensitivity: 0.38f);
             }
             else
@@ -831,6 +808,43 @@ public sealed class ViewportCameraController
 
         _camTransform.position = pos;
         _camTransform.rotation = rot;
+
+        ApplyShadowDistance(baseT);
+    }
+
+    /// <summary>
+    /// Vanilla tweened HDRP max shadow distance between its Body and Head presets on tab switches; since tab switches
+    /// no longer move the camera, blend it by our own zoom level instead (crisp face shadows when zoomed in).
+    /// </summary>
+    private void ApplyShadowDistance(float zoomT)
+    {
+        if (_vHeroRenderer == null) return;
+        try
+        {
+            if (_shadowDistBody < 0f)
+            {
+                _fShadowSettings ??= AccessTools.Field(typeof(VHeroRenderer), "_shadowSettings");
+                _fMaxShadowDistance ??= AccessTools.Field(typeof(VHeroRenderer), "maxShadowDistance");
+                object msd = _fMaxShadowDistance?.GetValue(_vHeroRenderer);
+                if (msd == null) return;
+                _mMaxShadowGet ??= AccessTools.Method(msd.GetType(), "Get", new[] { typeof(HeroRenderer.Target) });
+                if (_mMaxShadowGet == null) return;
+                _shadowDistBody = (float)_mMaxShadowGet.Invoke(msd, new object[] { HeroRenderer.Target.CCBody });
+                _shadowDistHead = (float)_mMaxShadowGet.Invoke(msd, new object[] { HeroRenderer.Target.CCHead });
+            }
+
+            float dist = Mathf.Lerp(_shadowDistBody, _shadowDistHead, zoomT);
+            if (Mathf.Abs(dist - _lastShadowDist) < 0.01f) return;
+            if (_fShadowSettings?.GetValue(_vHeroRenderer) is UnityEngine.Rendering.HighDefinition.HDShadowSettings ss && ss != null)
+            {
+                ss.maxShadowDistance.value = dist;
+                _lastShadowDist = dist;
+            }
+        }
+        catch
+        {
+            _shadowDistBody = _shadowDistHead = 0f; // never retry a broken lookup every frame
+        }
     }
 
     private void SyncFromCurrentCameraIfNeeded()
@@ -965,7 +979,6 @@ public sealed class ViewportCameraController
         AddMouseHint(stdRow.transform, NativeIcons.MouseLMB, "Rotate");
         AddMouseHint(stdRow.transform, NativeIcons.MouseMMB, "Pan");
         AddKeyHint(stdRow.transform, "SHIFT+RMB", "Light", out _, out _);
-        AddKeyHint(stdRow.transform, "SHIFT", "Face / Body", out _, out _);
         AddKeyHint(stdRow.transform, "R", "Reset", out _, out _);
 
         // 2. Sculpt Mode Controls Column (far-left neat vertical reference card on its own isolated sub-Canvas

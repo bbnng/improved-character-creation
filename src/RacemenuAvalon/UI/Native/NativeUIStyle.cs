@@ -168,7 +168,6 @@ public static class NativeUIStyle
     public static RectTransform CreateCollapsibleHeader(Transform parent, string title, GameObject targetBody, bool startExpanded, Action<bool> onToggled = null)
     {
         NativeIcons.EnsureBuilt();
-        targetBody.SetActive(startExpanded);
 
         var rowImg = CreatePanel("Collapse_" + title, parent, BandBg);
         var le = rowImg.gameObject.AddComponent<LayoutElement>();
@@ -186,7 +185,7 @@ public static class NativeUIStyle
         hlg.childForceExpandHeight = false;
 
         var chevImg = CreateRect("Chevron", rowImg.transform).gameObject.AddComponent<Image>();
-        chevImg.sprite = startExpanded ? NativeIcons.ChevronDown : NativeIcons.ChevronRight;
+        chevImg.sprite = NativeIcons.ChevronRight; // rotated to "down" by the CollapseAnimator
         chevImg.color = TextMuted;
         chevImg.raycastTarget = false;
         var chevLe = chevImg.gameObject.AddComponent<LayoutElement>();
@@ -201,13 +200,13 @@ public static class NativeUIStyle
         lblLe.flexibleHeight = 0f;
 
         bool expanded = startExpanded;
+        var anim = CollapseAnimator.Attach(targetBody, chevImg.rectTransform, startExpanded);
         var btn = rowImg.gameObject.AddComponent<Button>();
         ConfigureHoverColors(btn);
         btn.onClick.AddListener(() =>
         {
             expanded = !expanded;
-            targetBody.SetActive(expanded);
-            chevImg.sprite = expanded ? NativeIcons.ChevronDown : NativeIcons.ChevronRight;
+            anim.SetExpanded(expanded);
             onToggled?.Invoke(expanded);
         });
         return rowImg.rectTransform;
@@ -411,7 +410,7 @@ public static class NativeUIStyle
         var slLe = slider.gameObject.AddComponent<LayoutElement>();
         slLe.flexibleWidth = 1f;
         slLe.minWidth = 96f;
-        slLe.preferredHeight = 24f;
+        slLe.preferredHeight = 28f;
         slLe.flexibleHeight = 0f;
 
         string FormatVal(float v) => displayAsPercentInt ? Mathf.RoundToInt(v * 100f).ToString() : v.ToString(customFormat);
@@ -463,11 +462,24 @@ public static class NativeUIStyle
         slider.value = Mathf.Clamp(initial, min, max);
         slider.direction = Slider.Direction.LeftToRight;
 
+        // Full-height invisible raycast hit area so clicking anywhere along the slider strip grabs it effortlessly
+        var hitGo = new GameObject("HitArea", typeof(RectTransform), typeof(Image));
+        hitGo.transform.SetParent(sliderRt, false);
+        var hitImg = hitGo.GetComponent<Image>();
+        hitImg.color = new Color(0f, 0f, 0f, 0f);
+        hitImg.raycastTarget = true;
+        var hitRt = hitGo.GetComponent<RectTransform>();
+        hitRt.anchorMin = Vector2.zero;
+        hitRt.anchorMax = Vector2.one;
+        hitRt.offsetMin = new Vector2(-6f, 0f);
+        hitRt.offsetMax = new Vector2(6f, 0f);
+
         // 2px crisp horizontal track
         var bg = CreatePanel("TrackBg", sliderRt, TrackBg);
         bg.rectTransform.anchorMin = new Vector2(0f, 0.5f);
         bg.rectTransform.anchorMax = new Vector2(1f, 0.5f);
         bg.rectTransform.sizeDelta = new Vector2(0f, 2f);
+        bg.raycastTarget = false;
 
         // N10: Inset tick area by -10px to match handleArea & fillArea pixel-for-pixel!
         if (defaultTickValue.HasValue && max > min)
@@ -514,21 +526,35 @@ public static class NativeUIStyle
             slider.fillRect = fill.rectTransform;
         }
 
-        // Handle area centered vertically at height 11px; handle sizeDelta = (11, 0) + preserveAspect
+        // Generous 26x26 invisible grab hitbox on the handle while keeping the crisp 12x12 diamond visual centered
         var handleArea = CreateRect("HandleArea", sliderRt);
         handleArea.anchorMin = new Vector2(0f, 0.5f);
         handleArea.anchorMax = new Vector2(1f, 0.5f);
-        handleArea.sizeDelta = new Vector2(-10f, 11f);
+        handleArea.sizeDelta = new Vector2(-10f, 26f);
         handleArea.anchoredPosition = Vector2.zero;
 
         var handleGo = new GameObject("Handle", typeof(RectTransform), typeof(Image));
         handleGo.transform.SetParent(handleArea, false);
-        var handleImg = handleGo.GetComponent<Image>();
+        var handleHitImg = handleGo.GetComponent<Image>();
+        handleHitImg.color = new Color(0f, 0f, 0f, 0f);
+        handleHitImg.raycastTarget = true;
+        var handleRt = handleGo.GetComponent<RectTransform>();
+        handleRt.sizeDelta = new Vector2(26f, 0f);
+
+        var handleVisGo = new GameObject("HandleVisual", typeof(RectTransform), typeof(Image));
+        handleVisGo.transform.SetParent(handleRt, false);
+        var handleImg = handleVisGo.GetComponent<Image>();
         handleImg.sprite = NativeIcons.Diamond;
         handleImg.color = TextSelected;
         handleImg.preserveAspect = true;
-        var handleRt = handleGo.GetComponent<RectTransform>();
-        handleRt.sizeDelta = new Vector2(11f, 0f);
+        handleImg.raycastTarget = false;
+        var handleVisRt = handleVisGo.GetComponent<RectTransform>();
+        handleVisRt.anchorMin = new Vector2(0.5f, 0.5f);
+        handleVisRt.anchorMax = new Vector2(0.5f, 0.5f);
+        handleVisRt.pivot = new Vector2(0.5f, 0.5f);
+        handleVisRt.anchoredPosition = Vector2.zero;
+        handleVisRt.sizeDelta = new Vector2(12f, 12f);
+
         slider.handleRect = handleRt;
         slider.targetGraphic = handleImg;
 

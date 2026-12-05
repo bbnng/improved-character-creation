@@ -40,6 +40,12 @@ public sealed class FaceSliderDef
 /// </summary>
 public sealed unsafe class FaceMorphEngine
 {
+    public const string BrowSkinFollowId = "brow_skin_follow";
+
+    /// <summary>Stored offset (-1..1, missing = 0) -> skin follow fraction 0..1 (default 50%).</summary>
+    public static float BrowSkinFollowFromStored(float stored) => Mathf.Clamp01(0.5f + 0.5f * stored);
+    public static float BrowSkinFollowToStored(float follow) => Mathf.Clamp(follow * 2f - 1f, -1f, 1f);
+
     public static readonly FaceSliderDef[] SliderCatalog =
     {
         // 1. Face & Head
@@ -56,6 +62,8 @@ public sealed unsafe class FaceMorphEngine
         new FaceSliderDef { Id = "brow_width", DisplayName = "Brow Spacing", Category = FaceSliderCategory.Brow },
         new FaceSliderDef { Id = "brow_arch", DisplayName = "Brow Arch", Category = FaceSliderCategory.Brow },
         new FaceSliderDef { Id = "brow_tilt", DisplayName = "Brow Angle / Furrow", Category = FaceSliderCategory.Brow },
+        // Not a shape: how much of the brow's soft tissue moves with the eyebrow hair (stored as offset, 0 = 50%)
+        new FaceSliderDef { Id = BrowSkinFollowId, DisplayName = "Brow Skin Follow", Category = FaceSliderCategory.Brow },
 
         // 3. Eyes
         new FaceSliderDef { Id = "eye_size", DisplayName = "Eye Size", Category = FaceSliderCategory.Eyes },
@@ -150,6 +158,11 @@ public sealed unsafe class FaceMorphEngine
         public Vector3[] CanonDisp;        // runtime scratch: canonical displacement before seam protection
         public int[] FollowIdx;            // lash / beard / hair vertex -> head skin vertex it rides on (-1 = none)
         public float[] FollowW;            // 0..1 blend towards that skin vertex's displacement
+        // Hair resting on the skin (scalp caps, fringe roots): follow the skin TRIANGLE under it (barycentric) and keep
+        // its bind clearance, so bulging skin never pokes through a cap between cap vertices. -1 = vertex follow only.
+        public int[] FollowTri;            // first index into head Indices
+        public Vector3[] FollowBary;
+        public float[] FollowOff;          // bind clearance above that triangle (canonical metres, > 0)
         public Matrix4x4 CanonToMesh;
 
         public VertKind[] Kinds;
@@ -166,6 +179,7 @@ public sealed unsafe class FaceMorphEngine
         public float[] BrowW;          // static in-plane weight: 1 over the whole eyebrow shell footprint, ramps on skin only
         public float[] BrowWD;         // static Brow Ridge Depth weight (softer lid hold; depth-only so the shell may bend in Z)
         public float[] BrowSlide;      // 0..1: how much the vertex is conformed to the front skin surface while it slides
+        public float[] BrowCarry;      // skin only: 1 under the shell, fades up the forehead / sideways, 0 from the upper-lid crease down
         public float[] BrowLX, BrowLY; // runtime scratch: local in-plane displacement (x outward-positive), before fold scaling
         public Vector3[] BrowDisp;     // runtime scratch: final canonical brow displacement
         public bool BrowDispValid;
@@ -179,6 +193,7 @@ public sealed unsafe class FaceMorphEngine
     {
         public float FaceWidth, FaceLength, ForeheadHeight, ForeheadDepth, TempleWidth, CraniumSize;
         public float BrowHeight, BrowDepth, BrowWidth, BrowArch, BrowTilt;
+        public float BrowSkinFollow; // 0..1: share of the brow's in-plane motion carried by the skin under it
         public float EyeSize, EyeWidth, EyeHeight, EyeSpacing, EyeVertPos, EyeDepth, EyeSocketDepth, EyeTilt, EyelidUpper, EyelidLower;
         public float NoseLength, NoseHeight, NoseDepth, NoseWidth, NoseBridgeWidth, NoseBridgeDepth, NoseRidgeCurve, NoseTipHeight, NoseTipSize, NoseTipDepth, NostrilWidth, NostrilHeight;
         public float CheekboneHeight, CheekboneWidth, CheekboneDepth, CheekFullness;
@@ -233,6 +248,22 @@ public sealed unsafe class FaceMorphEngine
     private float _browShellInnerX = 0.004f, _browShellOuterX = 0.060f, _browShellCX = 0.032f, _browShellCY;
     private float _browHoldE0 = 1.03f;
     private float _browSideDown = 0.004f;
+    // Head skin spatial lookup (bind canonical): vertex hash grid + vertex -> incident skin triangles (CSR)
+    private const float SkinGridCell = 0.007f;
+    private const float HairGuardRange = 0.010f; // beard closer than this to the skin keeps its clearance above it
+    // Hair within HairRideFull of the scalp moves exactly with the skin patch under it (fading out by HairRideMax), so all
+    // hair layers move as one piece with the scalp: no parting opening up / scalp showing through when skull sliders
+    // (Forehead Height, Cranium, Temple ...) move layers at different depths by different amounts.
+    private const float HairRideFull = 0.025f;
+    private const float HairRideMax = 0.035f;
+    private Dictionary<long, List<int>> _skinGrid;
+    private int[] _skinTriStart = Array.Empty<int>();
+    private int[] _skinTriList = Array.Empty<int>();
+    private Vector3[] _headCurCanon = Array.Empty<Vector3>(); // runtime scratch: head canonical positions after sliders
+    private readonly float[] _browRoomBin = new float[BrowBins];
+    private readonly float[] _lashUpY = new float[BrowBins];
+    private readonly bool[] _lashUpReal = new bool[BrowBins];    // bin has measured upper lash roots (not extrapolated)
+    private float _browDropCap = 0.004f; // Brow Height -1 drop of the shell: 55% of the smallest brow-bottom -> lash-line gap     // lowest upper-lash root y per |x| bin (lid margin) // per |x| bin room below the shell (furrow / worried drop cap)
     private Vector3[] _browShellPts = Array.Empty<Vector3>();
     private Vector3[] _browShellNrm = Array.Empty<Vector3>();
     private int _browShellCount;
@@ -273,6 +304,28 @@ public sealed unsafe class FaceMorphEngine
     private Vector3[] _neckSeamPts = Array.Empty<Vector3>();
     private const float SeamInner = 0.008f;
     private const float SeamOuter = 0.036f;
+    private float _neckBandY = float.MinValue;
+    private Matrix4x4 _headToCanon = Matrix4x4.identity;
+
+    // In TG the back / top of the skull is part of the BODY mesh (the head mesh is the face + front of the skull). The face
+    // sliders' fields are evaluated on the body's skull vertices too (same canonical head space, same neck-seam protection)
+    // and handed to BodyMorphEngine, so Cranium / Forehead / Temple never split the head along the face/body seam.
+    private sealed class BodySkull
+    {
+        public Vector3[] KeyBase;      // body base-position array identity (new on every body rebind)
+        public FaceMeshData KeyHead;   // head mesh identity (new on every face rebind)
+        public string MeshName;
+        public int[] Idx;              // body vertex indices on the skull
+        public Vector3[] CanonPos;
+        public Vector3[] CanonNrm;
+        public float[] Protect;
+        public Matrix4x4 CanonToMesh;
+        public Vector3[] Dense;        // mesh-local deltas for every body vertex (zero off the skull), shared with BodyMorphEngine
+        public bool Sent;              // BodyMorphEngine currently holds non-zero deltas from us
+    }
+    private BodySkull _bodySkull;
+    private Vector3[] _bodySkullFailBase;
+    private FaceMeshData _bodySkullFailHead;
 
     public void ResetSessionState()
     {
@@ -299,6 +352,9 @@ public sealed unsafe class FaceMorphEngine
         _boundRig = null;
         _boundSignature = 0;
         _headMesh = null;
+        _bodySkull = null;
+        _bodySkullFailBase = null;
+        _bodySkullFailHead = null;
         _hf = null;
         _browShellCount = 0;
         _browShellPts = Array.Empty<Vector3>();
@@ -427,7 +483,7 @@ public sealed unsafe class FaceMorphEngine
         for (int i = 0; i < SliderCatalog.Length; i++)
         {
             var def = SliderCatalog[i];
-            if (def.Category != category) continue;
+            if (def.Category != category || def.Id == BrowSkinFollowId) continue;
             // Keep ear point / chin cleft modest during randomizing so results stay natural
             float cap = (def.Id == "ear_point" || def.Id == "chin_cleft") ? intensity * 0.35f : intensity;
             float v = UnityEngine.Random.Range(-cap, cap);
@@ -526,15 +582,33 @@ public sealed unsafe class FaceMorphEngine
 
                 // Pass 2: followers take the displacement of the skin under them (no lash detachment, no beard / hairline
                 // sinking into or floating off the skin when the skin gets brow-rigid / eye / temple / mouth fields they lack)
+                if (isHead) UpdateHeadCurrentCanon();
                 if (follow)
                 {
                     var src = _headMesh.CanonDisp;
+                    var hIdx = _headMesh.Indices;
                     for (int i = 0; i < vc; i++)
                     {
                         float w = fm.FollowW[i];
-                        if (w <= 0f || fm.SeamProtect[i] <= 0.0005f) continue;
+                        int ft = fm.FollowTri != null ? fm.FollowTri[i] : -1;
+                        if ((w <= 0f && ft < 0) || fm.SeamProtect[i] <= 0.0005f) continue;
                         int j = fm.FollowIdx[i];
-                        Vector3 d = cd[i] + (src[j] - cd[i]) * w;
+                        Vector3 skinD;
+                        if (ft >= 0)
+                        {
+                            Vector3 fb = fm.FollowBary[i];
+                            skinD = src[hIdx[ft]] * fb.x + src[hIdx[ft + 1]] * fb.y + src[hIdx[ft + 2]] * fb.z;
+                        }
+                        else skinD = src[j];
+                        // Lash roots sit on the lid margin, below the crease where the brow's skin carry is zero, but long lash
+                        // tips are nearest to lid skin higher up that DOES carry brow motion -> tips pulled up = stretched lashes.
+                        // Lashes never take brow-slider motion from the skin they copy (every other field still applies).
+                        if (fm.Kinds[i] == VertKind.Eyelash && _headMesh.BrowDispValid && _headMesh.BrowDisp != null)
+                            skinD -= _headMesh.BrowDisp[j];
+                        Vector3 d = cd[i] + (skinD - cd[i]) * w;
+                        if (ft >= 0)
+                            d = KeepAboveSkinTriangle(ft, fm.FollowBary[i], fm.CanonPositions[i], d,
+                                fm.FollowOff[i] * 0.85f + Mathf.Min(0.0008f, skinD.magnitude * 0.08f));
                         if (fm.Kinds[i] == VertKind.Eyelash)
                         {
                             Vector3 wp = fm.CanonPositions[i];
@@ -562,6 +636,13 @@ public sealed unsafe class FaceMorphEngine
                 {
                     for (int i = 0; i < vc; i++)
                         if (fm.Kinds[i] == VertKind.Teeth && cd[i].z > _teethDzBound) cd[i].z = _teethDzBound;
+                }
+                // Eyebrow shell vertices that slid over the skull (brow sliders): keep them above the REAL skin triangle at
+                // their destination (the front height field is too coarse on the curved brow ridge / temples).
+                if (isHead && hasBrowDisp && fm.BrowAttachOff != null)
+                {
+                    UpdateHeadCurrentCanon();
+                    GuardSlidBrowShell(fm, cd);
                 }
                 if (isHead) headCanonValid = true;
 
@@ -612,6 +693,9 @@ public sealed unsafe class FaceMorphEngine
             if (meshHasMorph)
                 _sessionTouched[fm.Mesh.Name] = fm;
         }
+
+        // The body mesh's half of the skull takes the same skull fields (no split along the face/body seam)
+        UpdateBodySkull(ctx, in p, eyeDx, eyeFaceWidthDx, eyeDy, eyeDz, eyeScaleG, faceLenShiftY, mouthDy, mouthDz, in rigidRef);
 
         // Keep the sculptor's CPU copy of the composed head (raycast / brush preview / OBJ export) in sync.
         if (_headMesh != null && _headMesh.Mesh != null && Plugin.Sculpt?.GetHeadSculptDeltas(_headMesh.Mesh.Name) != null)
@@ -698,6 +782,7 @@ public sealed unsafe class FaceMorphEngine
         p.BrowWidth = Get("brow_width");
         p.BrowArch = Get("brow_arch");
         p.BrowTilt = Get("brow_tilt");
+        p.BrowSkinFollow = BrowSkinFollowFromStored(map.TryGetValue(BrowSkinFollowId, out float bsf) ? bsf : 0f); // no AnyActive
         p.AnyBrow = p.BrowHeight != 0f || p.BrowDepth != 0f || p.BrowWidth != 0f || p.BrowArch != 0f || p.BrowTilt != 0f;
 
         return p;
@@ -895,7 +980,10 @@ public sealed unsafe class FaceMorphEngine
             // hair, so Forehead Height stretched the upper half of the eyebrows).
             float yMask = SmoothStep(_browTopY + 0.001f, Mathf.Max(_foreheadY + 0.020f, _browTopY + 0.024f), wp.y);
             float zMask = SmoothStep(_earFrontZ - 0.01f, _foreheadZ - 0.03f, wp.z);
-            d.y += p.ForeheadHeight * 0.016f * yMask * zMask * hairAtten;
+            // Moves the forehead / hairline, not the whole front of the cranium: fade out towards the top of the head
+            // (sinking the crown 16mm split the hair along the parting).
+            float topFade = SmoothStep(_headTopY - 0.004f, Mathf.Min(_foreheadY + 0.045f, _headTopY - 0.02f), wp.y);
+            d.y += p.ForeheadHeight * 0.016f * yMask * zMask * topFade * hairAtten;
         }
 
         if (Mathf.Abs(p.ForeheadDepth) > 1e-4f)
@@ -952,7 +1040,8 @@ public sealed unsafe class FaceMorphEngine
         float inner = _browShellInnerX, outer = _browShellOuterX;
 
         // Height: up to 11.5mm up; down scales linearly up to the room above the upper lid (zero dead zone on negative half).
-        float h = p.BrowHeight > 0f ? p.BrowHeight * 0.0115f : p.BrowHeight * Mathf.Min(0.0115f, capDown);
+        float h = p.BrowHeight > 0f ? p.BrowHeight * 0.0115f
+            : p.BrowHeight * (_browShellCount > 0 ? _browDropCap : Mathf.Min(0.0115f, capDown));
 
         // Arch: bell over the brow; a NEGATIVE arch flattens by lifting the ends instead of sinking the peak into the lid.
         float archA = p.BrowArch * 0.0105f;
@@ -960,25 +1049,23 @@ public sealed unsafe class FaceMorphEngine
         float archPk = Mathf.Lerp(inner, outer, 0.58f);
         float archHw = Mathf.Max(0.014f, (outer - inner) * 0.5f * 1.15f);
 
-        // Tilt: a true (rigid) rotation of the brow about its centre, lifted so its lowest point never sinks below capDown.
-        float th = p.BrowTilt * 0.30f;
-        float sT = Mathf.Sin(th), cT = Mathf.Cos(th);
-        float tiltLift = 0f;
-        if (p.BrowTilt != 0f)
-        {
-            float minDy = 0f;
-            for (int k = 0; k < _browShellCount; k++)
-            {
-                Vector3 sp = _browShellPts[k];
-                float rx = Mathf.Abs(sp.x) - _browShellCX, ry = sp.y - _browShellCY;
-                float dy = rx * sT + ry * cT - ry;
-                if (dy < minDy) minDy = dy;
-            }
-            tiltLift = Mathf.Max(0f, -minDy - capDown);
-        }
+        // Angle / Furrow (+): inner brow heads pull DOWN and IN towards the nose, tails lift a little (scowl).
+        // (-): inner heads rise, tails drop a little (worried). Drops are capped per column by the room above the lid.
+        float tilt = p.BrowTilt;
+        float span = Mathf.Max(0.004f, outer - inner);
+        float furrowIn = Mathf.Min(0.003f, 0.40f * inner);
+
+        // With an eyebrow shell, Height / Arch / Spacing / Furrow move the shell fully (it slides over the skull) and the skin
+        // under it by "Brow Skin Follow" (BrowCarry: zero from the upper-lid crease down, so the lid and lashes never stretch).
+        // Heads without a shell (brows painted into the skin) keep the full skin-moving fallback.
+        bool shellOnly = _browShellCount > 0;
+        float skinFollow = shellOnly ? p.BrowSkinFollow : 1f;
 
         // Spacing: rigid sideways shift; inwards limited by the gap between the two shells (they must never overlap).
-        float widthA = p.BrowWidth > 0f ? p.BrowWidth * 0.0105f : p.BrowWidth * Mathf.Min(0.0105f, BrowRoomK * inner);
+        // Inwards (with a shell): the whole brow moves up to 7.5mm; only the heads are eased towards a limit just short of
+        // the midline below (they start ~4mm from it), so the brows come visibly closer without ever crossing.
+        float widthA = p.BrowWidth > 0f ? p.BrowWidth * 0.0105f
+            : p.BrowWidth * (_browShellCount > 0 ? 0.0075f : Mathf.Min(0.0105f, BrowRoomK * inner));
         float midFadeEnd = Mathf.Max(inner, 0.002f);
 
         float depthA = p.BrowDepth > 0f ? p.BrowDepth * 0.0115f : p.BrowDepth * 0.0060f;
@@ -991,7 +1078,15 @@ public sealed unsafe class FaceMorphEngine
             for (int i = 0; i < fm.VertCount; i++)
             {
                 float w = fm.BrowW[i];
-                if (w <= 1e-5f || !inPlane) { fm.BrowLX[i] = 0f; fm.BrowLY[i] = 0f; continue; }
+                bool isShell = fm.Kinds[i] == VertKind.Eyebrow;
+                // Shell mode: the hair moves 100%; the skin under it carries "Brow Skin Follow" of the motion
+                if (shellOnly && !isShell)
+                    w = fm.BrowCarry != null ? fm.BrowCarry[i] * skinFollow : 0f;
+                if (w <= 1e-5f || !inPlane)
+                {
+                    fm.BrowLX[i] = 0f; fm.BrowLY[i] = 0f;
+                    continue;
+                }
                 Vector3 wp = fm.CanonPositions[i];
                 float absX = Mathf.Abs(wp.x);
                 float lx = 0f, ly = h;
@@ -1003,13 +1098,33 @@ public sealed unsafe class FaceMorphEngine
                     ly += archA * bell + archLift;
                 }
                 float midF = SmoothStep(0f, midFadeEnd, absX);
-                if (th != 0f)
+                if (tilt != 0f)
                 {
-                    float rx = absX - _browShellCX, ry = wp.y - _browShellCY;
-                    lx += (rx * cT - ry * sT - rx) * midF;
-                    ly += rx * sT + ry * cT - ry + tiltLift;
+                    float t = Mathf.Clamp01((absX - inner) / span);
+                    float innerK = 1f - SmoothStep(0f, 0.65f, t);
+                    float outerK = SmoothStep(0.45f, 1f, t);
+                    float room = BinCurve(_browRoomBin, absX);
+                    if (tilt > 0f)
+                    {
+                        ly += tilt * (outerK * 0.0025f - innerK * Mathf.Min(0.006f, 0.70f * room));
+                        lx -= tilt * innerK * furrowIn * midF;
+                    }
+                    else
+                    {
+                        float g = -tilt;
+                        ly += g * (innerK * 0.007f - outerK * Mathf.Min(0.003f, 0.60f * room));
+                    }
                 }
                 if (widthA != 0f) lx += widthA * midF;
+                // Spacing + furrow inwards together may never push the heads across the midline: soft-saturate the inward
+                // shift towards a limit that is 85% of the head's distance to the midline and grows further out the brow.
+                if (shellOnly && lx < 0f)
+                {
+                    float lim = 0.85f * inner + 0.5f * Mathf.Max(0f, absX - inner);
+                    float a = -lx / Mathf.Max(lim, 1e-5f);
+                    float th2 = a > 9f ? 1f : (1f - Mathf.Exp(-2f * a)) / (1f + Mathf.Exp(-2f * a)); // tanh
+                    lx = -lim * th2;
+                }
                 fm.BrowLX[i] = lx * w;
                 fm.BrowLY[i] = ly * w;
             }
@@ -1018,7 +1133,7 @@ public sealed unsafe class FaceMorphEngine
         // 2. Symmetric fold guard (vertical first, then sideways): take the conservative min across both sides so minor
         //    mesh triangulation asymmetry never makes one eyebrow move farther than the other.
         float sx = 1f, sy = 1f;
-        if (inPlane && _headMesh != null && _headMesh.BrowLX != null && _browFoldTris.Length > 0)
+        if (inPlane && (!shellOnly || skinFollow > 0f) && _headMesh != null && _headMesh.BrowLX != null && _browFoldTris.Length > 0)
         {
             float syR = BrowFoldBisect(+1, 0f, 1f, true);
             float syL = BrowFoldBisect(-1, 0f, 1f, true);
@@ -1037,8 +1152,9 @@ public sealed unsafe class FaceMorphEngine
             {
                 Vector3 wp = fm.CanonPositions[i];
                 float side = wp.x >= 0f ? 1f : -1f;
-                float lx = fm.BrowLX[i] * sx;
-                float ly = fm.BrowLY[i] * sy;
+                bool fullShell = shellOnly && fm.Kinds[i] == VertKind.Eyebrow;
+                float lx = fm.BrowLX[i] * (fullShell ? 1f : sx);
+                float ly = fm.BrowLY[i] * (fullShell ? 1f : sy);
                 Vector3 d = Vector3.zero;
                 if (lx != 0f || ly != 0f)
                 {
@@ -1247,6 +1363,148 @@ public sealed unsafe class FaceMorphEngine
         return true;
     }
 
+    private void UpdateHeadCurrentCanon()
+    {
+        var hm = _headMesh;
+        if (hm == null) return;
+        if (_headCurCanon.Length != hm.VertCount) _headCurCanon = new Vector3[hm.VertCount];
+        var cp = hm.CanonPositions;
+        var cd = hm.CanonDisp;
+        for (int v = 0; v < hm.VertCount; v++) _headCurCanon[v] = cp[v] + cd[v];
+    }
+
+    /// <summary>Pushes a follower out along its skin triangle's (current) normal until it has at least `required` clearance.</summary>
+    private Vector3 KeepAboveSkinTriangle(int triBase, Vector3 bary, Vector3 bindPos, Vector3 disp, float required)
+    {
+        var idx = _headMesh.Indices;
+        var cur = _headCurCanon;
+        int a = idx[triBase], b = idx[triBase + 1], c = idx[triBase + 2];
+        if (a >= cur.Length || b >= cur.Length || c >= cur.Length) return disp;
+        Vector3 n = OutwardTriNormal(a, b, c, cur);
+        if (n == Vector3.zero) return disp;
+        Vector3 foot = cur[a] * bary.x + cur[b] * bary.y + cur[c] * bary.z;
+        float clearance = Vector3.Dot(bindPos + disp - foot, n);
+        return clearance >= required ? disp : disp + n * (required - clearance);
+    }
+
+    /// <summary>Unit triangle normal from `pos`, oriented like the bind skin normals (outwards).</summary>
+    private Vector3 OutwardTriNormal(int a, int b, int c, Vector3[] pos)
+    {
+        Vector3 n = Vector3.Cross(pos[b] - pos[a], pos[c] - pos[a]);
+        float nl = n.magnitude;
+        if (nl < 1e-12f) return Vector3.zero;
+        var bn = _headMesh.CanonNormals;
+        if (Vector3.Dot(n, bn[a] + bn[b] + bn[c]) < 0f) n = -n;
+        return n / nl;
+    }
+
+    private static long SkinKey(int x, int y, int z) =>
+        ((long)(x + 1048576) << 42) | ((long)(y + 1048576) << 21) | (long)(z + 1048576);
+
+    private int NearestSkinVertex(Vector3 p, float maxD)
+    {
+        if (_skinGrid == null) return -1;
+        var cp = _headMesh.CanonPositions;
+        float inv = 1f / SkinGridCell;
+        int cx = Mathf.FloorToInt(p.x * inv), cy = Mathf.FloorToInt(p.y * inv), cz = Mathf.FloorToInt(p.z * inv);
+        int r = Mathf.CeilToInt(maxD * inv);
+        float best = maxD * maxD; int bestV = -1;
+        for (int dx = -r; dx <= r; dx++)
+            for (int dy = -r; dy <= r; dy++)
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    if (!_skinGrid.TryGetValue(SkinKey(cx + dx, cy + dy, cz + dz), out var list)) continue;
+                    for (int q = 0; q < list.Count; q++)
+                    {
+                        float d2 = (cp[list[q]] - p).sqrMagnitude;
+                        if (d2 < best) { best = d2; bestV = list[q]; }
+                    }
+                }
+        return bestV;
+    }
+
+    /// <summary>Closest skin triangle (among those around `nearV`) to p, using positions `pos`. False if none.</summary>
+    private bool ClosestSkinTriangle(Vector3 p, int nearV, Vector3[] pos, out int triBase, out Vector3 bary, out float dist)
+    {
+        triBase = -1; bary = default; dist = float.MaxValue;
+        if (nearV < 0 || nearV + 1 >= _skinTriStart.Length) return false;
+        var idx = _headMesh.Indices;
+        for (int k = _skinTriStart[nearV]; k < _skinTriStart[nearV + 1]; k++)
+        {
+            int t = _skinTriList[k];
+            Vector3 a = pos[idx[t]], b = pos[idx[t + 1]], c = pos[idx[t + 2]];
+            Vector3 bc = ClosestPointBary(p, a, b, c);
+            Vector3 q = a * bc.x + b * bc.y + c * bc.z;
+            float d = (p - q).sqrMagnitude;
+            if (d < dist) { dist = d; triBase = t; bary = bc; }
+        }
+        if (triBase < 0) return false;
+        dist = Mathf.Sqrt(dist);
+        return true;
+    }
+
+    /// <summary>Barycentric coordinates of the closest point on triangle abc to p (Ericson, Real-Time Collision Detection).</summary>
+    private static Vector3 ClosestPointBary(Vector3 p, Vector3 a, Vector3 b, Vector3 c)
+    {
+        Vector3 ab = b - a, ac = c - a, ap = p - a;
+        float d1 = Vector3.Dot(ab, ap), d2 = Vector3.Dot(ac, ap);
+        if (d1 <= 0f && d2 <= 0f) return new Vector3(1f, 0f, 0f);
+        Vector3 bp = p - b;
+        float d3 = Vector3.Dot(ab, bp), d4 = Vector3.Dot(ac, bp);
+        if (d3 >= 0f && d4 <= d3) return new Vector3(0f, 1f, 0f);
+        float vc = d1 * d4 - d3 * d2;
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f) { float v = d1 / (d1 - d3); return new Vector3(1f - v, v, 0f); }
+        Vector3 cpv = p - c;
+        float d5 = Vector3.Dot(ab, cpv), d6 = Vector3.Dot(ac, cpv);
+        if (d6 >= 0f && d5 <= d6) return new Vector3(0f, 0f, 1f);
+        float vb = d5 * d2 - d1 * d6;
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f) { float w = d2 / (d2 - d6); return new Vector3(1f - w, 0f, w); }
+        float va = d3 * d6 - d5 * d4;
+        if (va <= 0f && (d4 - d3) >= 0f && (d5 - d6) >= 0f)
+        {
+            float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+            return new Vector3(0f, 1f - w, w);
+        }
+        float denom = 1f / (va + vb + vc);
+        float vv = vb * denom, ww = vc * denom;
+        return new Vector3(1f - vv - ww, vv, ww);
+    }
+
+    /// <summary>
+    /// Slid eyebrow-shell vertices: find the skin triangle under the destination and push the vertex out to its authored
+    /// clearance (+0.15mm) if the skin would poke through. Canonical space, before seam protection / mesh conversion.
+    /// </summary>
+    private void GuardSlidBrowShell(FaceMeshData fm, Vector3[] cd)
+    {
+        if (_skinGrid == null || _headCurCanon.Length != fm.VertCount) return;
+        var cp = fm.CanonPositions;
+        float unitsPerM = Mathf.Clamp(fm.CanonToMesh.MultiplyVector(Vector3.up).magnitude, 1e-4f, 1e4f);
+        for (int i = 0; i < fm.VertCount; i++)
+        {
+            if (fm.Kinds[i] != VertKind.Eyebrow) continue;
+            Vector3 bd = fm.BrowDisp[i];
+            float slid = Mathf.Sqrt(bd.x * bd.x + bd.y * bd.y);
+            float fade = SmoothStep(0.0005f, 0.002f, slid);
+            if (fade <= 0f) continue;
+            int nv = NearestSkinVertex(cp[i] + bd, 0.012f);
+            if (nv < 0) continue;
+            Vector3 p = cp[i] + cd[i];
+            if (!ClosestSkinTriangle(p, nv, _headCurCanon, out int t, out Vector3 bc, out _)) continue;
+            var idx = _headMesh.Indices;
+            int a = idx[t], b = idx[t + 1], c = idx[t + 2];
+            Vector3 n = OutwardTriNormal(a, b, c, _headCurCanon);
+            if (n == Vector3.zero) continue;
+            Vector3 foot = _headCurCanon[a] * bc.x + _headCurCanon[b] * bc.y + _headCurCanon[c] * bc.z;
+            float clearance = Vector3.Dot(p - foot, n);
+            float off = fm.BrowAttachTri[i] >= 0 ? Mathf.Abs(fm.BrowAttachOff[i]) / unitsPerM : 0.0005f;
+            // Extra margin grows with the slide: shell triangles that moved onto more curved skin (temples, brow ridge) must
+            // also clear skin bulging up BETWEEN their vertices. <= 0.8mm, invisible under brow hair.
+            float required = Mathf.Clamp(off, 0.0003f, 0.003f) * 0.9f + 0.00015f + Mathf.Min(0.0008f, slid * 0.10f);
+            if (clearance < required)
+                cd[i] += n * ((required - clearance) * fade);
+        }
+    }
+
     private static void ApplyBrowShellClearance(FaceMeshData fm)
     {
         var pos = fm.FinalPositions;
@@ -1267,6 +1525,15 @@ public sealed unsafe class FaceMorphEngine
             float required = Mathf.Abs(off0) * 0.85f;
             if (clearance >= required) continue;
             Vector3 push = n * (required - clearance);
+            // A shell vertex that slid over the skull (brow sliders) no longer floats over its bind-time triangle; its height
+            // is already re-derived from the skin surface at the destination, so the old plane must not push it off the skin.
+            if (fm.BrowDispValid && fm.BrowDisp != null)
+            {
+                Vector3 bd = fm.BrowDisp[i];
+                float slid = Mathf.Sqrt(bd.x * bd.x + bd.y * bd.y);
+                push *= 1f - SmoothStep(0.0005f, 0.002f, slid);
+                if (push.sqrMagnitude < 1e-14f) continue;
+            }
             pos[i] += push;
             fm.MorphDeltas[i] += push;
             fm.VertDirty[i] = true;
@@ -2337,6 +2604,133 @@ public sealed unsafe class FaceMorphEngine
         }
     }
 
+    // =========================================================================
+    // BODY SKULL: the body mesh's back / top of the head follows the face sliders
+    // =========================================================================
+
+    private void UpdateBodySkull(TargetContext ctx, in ActiveFaceParams p, float eyeDx, float eyeFaceWidthDx, float eyeDy,
+        float eyeDz, float eyeScaleG, float faceLenShiftY, float mouthDy, float mouthDz, in BrowRef rigidRef)
+    {
+        var bm = Plugin.BodyMorphs;
+        if (bm == null) return;
+        // Nothing to evaluate and nothing to clear: don't even touch the body
+        if (!p.AnyActive && (_bodySkull == null || !_bodySkull.Sent)) return;
+        var bs = EnsureBodySkull(ctx, bm);
+        if (bs == null) return;
+
+        var dense = bs.Dense;
+        bool changed = false, any = false;
+        if (p.AnyActive)
+        {
+            for (int k = 0; k < bs.Idx.Length; k++)
+            {
+                Vector3 d = EvaluateVertex(in p, bs.CanonPos[k], bs.CanonNrm[k], VertKind.Skin, eyeDx, eyeFaceWidthDx, eyeDy, eyeDz,
+                    eyeScaleG, faceLenShiftY, mouthDy, mouthDz, Vector3.zero, 0f, in rigidRef, applyGuard: false);
+                Vector3 md = d.sqrMagnitude > 1e-12f ? bs.CanonToMesh.MultiplyVector(d * bs.Protect[k]) : Vector3.zero;
+                int vi = bs.Idx[k];
+                if ((md - dense[vi]).sqrMagnitude > 1e-14f) changed = true;
+                dense[vi] = md;
+                if (md.sqrMagnitude > 1e-14f) any = true;
+            }
+        }
+        else
+        {
+            Array.Clear(dense, 0, dense.Length);
+            changed = true;
+        }
+        if (!changed && any == bs.Sent) return; // e.g. a nose / mouth slider: the skull did not move, no body re-upload
+
+        bm.SetHeadDeltas(bs.MeshName, any ? dense : null);
+        bs.Sent = any;
+        Plugin.Sculpt?.RefreshMorphComposition(); // brush raycasts / OBJ export see the moved skull
+    }
+
+    private BodySkull EnsureBodySkull(TargetContext ctx, BodyMorphEngine bm)
+    {
+        if (_headMesh == null || _headMesh.BindPoses == null || _headMesh.SlotWeight == null || _neckBandY == float.MinValue)
+            return null;
+        if (!bm.TryGetSkullHost(ctx, out string name, out var pos, out var nrm, out var bps, out var used, out int bc))
+            return null;
+        if (_bodySkull != null && _bodySkull.KeyBase == pos && _bodySkull.KeyHead == _headMesh) return _bodySkull;
+        if (_bodySkullFailBase == pos && _bodySkullFailHead == _headMesh) return null; // already known: no skull on this body
+        _bodySkull = null;
+        _bodySkullFailBase = pos;
+        _bodySkullFailHead = _headMesh;
+
+        // Bone shared by body and head that carries most of the head mesh's skin weight (the Head bone): maps the body's bind
+        // space into the head's, exactly like the seam scan, so coincident seam vertices land on the same canonical point.
+        var headSlots = SlotMap(_headMesh);
+        int bSlot = -1, hSlot = -1;
+        float bestW = -1f;
+        for (int s = 0; s < bc; s++)
+        {
+            if (!headSlots.TryGetValue(used[s], out int hs) || hs >= _headMesh.BindPoses.Length || hs >= _headMesh.SlotWeight.Length)
+                continue;
+            if (_headMesh.SlotWeight[hs] > bestW) { bestW = _headMesh.SlotWeight[hs]; bSlot = s; hSlot = hs; }
+        }
+        if (bSlot < 0) return null;
+
+        Matrix4x4 toCanon = _headToCanon * (ToMatrix(in _headMesh.BindPoses[hSlot]).inverse * ToMatrix(in bps[bSlot]));
+        Matrix4x4 canonToMesh = toCanon.inverse;
+        Matrix4x4 normalMat = canonToMesh.transpose;
+
+        // Head + upper neck only (never the torso / arms); the neck seam is pinned exactly like the head mesh's own
+        // (same formula, so the two meshes agree everywhere along their shared border).
+        float yLo = _neckBandY - 0.03f, yHi = _headTopY + 0.12f;
+        float outerSq = SeamOuter * SeamOuter;
+        var idx = new List<int>(4096);
+        var cp = new List<Vector3>(4096);
+        var cn = new List<Vector3>(4096);
+        var pr = new List<float>(4096);
+        float topY = float.MinValue;
+        for (int i = 0; i < pos.Length; i++)
+        {
+            Vector3 wp = toCanon.MultiplyPoint3x4(pos[i]);
+            if (wp.y < yLo || wp.y > yHi || Mathf.Abs(wp.x) > 0.16f) continue;
+            float protect = SmoothStep(yLo, _neckBandY, wp.y);
+            if (wp.y <= _neckBandY + SeamOuter && _neckSeamPts.Length > 0)
+            {
+                float minD2 = outerSq;
+                for (int s = 0; s < _neckSeamPts.Length; s++)
+                {
+                    float d2 = (wp - _neckSeamPts[s]).sqrMagnitude;
+                    if (d2 < minD2) minD2 = d2;
+                }
+                if (minD2 < outerSq) protect *= SmoothStep(SeamInner, SeamOuter, Mathf.Sqrt(minD2));
+            }
+            if (protect <= 0.0005f) continue;
+            Vector3 n = nrm != null && i < nrm.Length ? normalMat.MultiplyVector(nrm[i]) : Vector3.zero;
+            idx.Add(i);
+            cp.Add(wp);
+            cn.Add(n.sqrMagnitude > 1e-12f ? n.normalized : Vector3.up);
+            pr.Add(protect);
+            if (wp.y > topY) topY = wp.y;
+        }
+        if (idx.Count == 0)
+        {
+            Plugin.Log.LogInfo($"[FaceMorph] Body skull: no head vertices on '{name}'.");
+            return null;
+        }
+
+        _bodySkull = new BodySkull
+        {
+            KeyBase = pos,
+            KeyHead = _headMesh,
+            MeshName = name,
+            Idx = idx.ToArray(),
+            CanonPos = cp.ToArray(),
+            CanonNrm = cn.ToArray(),
+            Protect = pr.ToArray(),
+            CanonToMesh = canonToMesh,
+            Dense = new Vector3[pos.Length],
+        };
+        _bodySkullFailBase = null;
+        _bodySkullFailHead = null;
+        Plugin.Log.LogInfo($"[FaceMorph] Body skull: {idx.Count} vertices of '{name}' follow the face sliders " +
+                           $"(neck band {_neckBandY * 1000f:F1}mm, body skull top {topY * 1000f:F1}mm, head mesh top {_headTopY * 1000f:F1}mm).");
+        return _bodySkull;
+    }
+
     private static Matrix4x4 ToMatrix(in float3x4 m)
     {
         var r = Matrix4x4.identity;
@@ -2539,6 +2933,7 @@ public sealed unsafe class FaceMorphEngine
             headToCanon = BuildHeadToCanon(right, up, fwd, headBindOrigin);
         }
 
+        _headToCanon = headToCanon;
         TransformAllToCanon(headToCanon, headSlots, bones, scale, buildWelds: true);
         return true;
     }
@@ -2798,6 +3193,7 @@ public sealed unsafe class FaceMorphEngine
             if (y > maxY) maxY = y;
         }
         float neckBandY = minY + (maxY - minY) * 0.24f;
+        _neckBandY = neckBandY;
 
         var openWelds = new HashSet<int>();
         foreach (var kv in edgeCounts)
@@ -3216,10 +3612,10 @@ public sealed unsafe class FaceMorphEngine
         _lashRootPts = Array.Empty<Vector3>();
         _browShellDisp = Array.Empty<Vector3>();
         _lidHoldEnd = 0.006f;
-        for (int b = 0; b < BrowBins; b++) _lidFisY[b] = _eyeMid.y;
+        for (int b = 0; b < BrowBins; b++) { _lidFisY[b] = _eyeMid.y; _lashUpY[b] = float.NaN; _lashUpReal[b] = false; }
         foreach (var fm in _meshes)
         {
-            fm.BrowW = null; fm.BrowWD = null; fm.BrowSlide = null; fm.BrowLX = null; fm.BrowLY = null;
+            fm.BrowW = null; fm.BrowWD = null; fm.BrowSlide = null; fm.BrowCarry = null; fm.BrowLX = null; fm.BrowLY = null;
             fm.BrowDisp = null; fm.BrowDispValid = false;
             fm.BrowAttachTri = null; fm.BrowAttachBary = null; fm.BrowAttachOff = null;
         }
@@ -3260,6 +3656,8 @@ public sealed unsafe class FaceMorphEngine
                 }
             }
             _lashRootPts = roots.ToArray();
+            for (int b = 0; b < BrowBins; b++) { _lashUpY[b] = upMin[b]; _lashUpReal[b] = !float.IsNaN(upMin[b]); }
+            FillBinsLinear(_lashUpY);
             bool anyFis = false;
             for (int b = 0; b < BrowBins; b++)
             {
@@ -3382,7 +3780,17 @@ public sealed unsafe class FaceMorphEngine
                 if (wi <= 1e-5f && wdi <= 1e-5f) continue;
                 if (w == null) { w = new float[fm.VertCount]; wd = new float[fm.VertCount]; sl = new float[fm.VertCount]; }
                 w[i] = wi;
-                wd[i] = wdi;
+                // Brow Ridge Depth pushes skin forward: fade it on sideways-facing skin and just past the brow tail, where
+                // the temple hairline sits a few mm above the skin (pushing there made skin poke through the hair).
+                {
+                    Vector3 cpos = fm.CanonPositions[i];
+                    float latD = SmoothStep(_browShellOuterX + 0.010f, _browShellOuterX - 0.002f, Mathf.Abs(cpos.x));
+                    float faceD = SmoothStep(0.35f, 0.65f, fm.CanonNormals[i].z);
+                    // The ridge is ~1.5cm tall: no forward bulge up the forehead where fringes / scalp caps lie on the skin
+                    float ytop = BinCurve(_browTop, Mathf.Abs(cpos.x));
+                    float upD = SmoothStep(ytop + 0.020f, ytop + 0.006f, cpos.y);
+                    wd[i] = wdi * latD * faceD * upD;
+                }
                 float zs = HfSample(fm.CanonPositions[i].x, fm.CanonPositions[i].y);
                 float front = float.IsNaN(zs) ? 0f : SmoothStep(0.012f, 0.004f, zs - fm.CanonPositions[i].z);
                 sl[i] = front * SmoothStep(0.25f, 0.45f, fm.CanonNormals[i].z);
@@ -3390,12 +3798,30 @@ public sealed unsafe class FaceMorphEngine
             }
             if (w == null) continue;
             fm.BrowW = w; fm.BrowWD = wd; fm.BrowSlide = sl;
+
+            // Skin carry: the footprint weight (1 under the shell, long fade up the forehead / sideways, lid-margin hold),
+            // additionally zeroed from the upper-lid crease down (crease ~ halfway between lash roots and brow bottom), so
+            // the lid, lashes and eye opening never change; only the skin between crease and brow absorbs the stretch.
+            var carry = new float[fm.VertCount];
+            for (int i = 0; i < fm.VertCount; i++)
+            {
+                if (fm.Kinds[i] != VertKind.Skin || w[i] <= 1e-5f) continue;
+                Vector3 cpos = fm.CanonPositions[i];
+                float ax = Mathf.Abs(cpos.x);
+                float bot = BinCurve(_browBot, ax);
+                float lash = BinCurve(_lashUpY, ax);
+                if (float.IsNaN(lash)) lash = _eyeMid.y + R * 0.6f;
+                float crease = lash + Mathf.Max(0.002f, (bot - lash) * 0.5f);
+                carry[i] = w[i] * SmoothStep(crease, Mathf.Max(crease + 0.001f, bot - 0.001f), cpos.y);
+            }
+            fm.BrowCarry = carry;
             fm.BrowLX = new float[fm.VertCount]; fm.BrowLY = new float[fm.VertCount];
             fm.BrowDisp = new Vector3[fm.VertCount];
         }
 
         // 5. Room below the shell (rigid cap for every downward move): march down along the surface until the weight dies
         _browSideDown = 0.004f;
+        for (int b = 0; b < BrowBins; b++) _browRoomBin[b] = float.NaN;
         if (_browShellCount > 0)
         {
             float minRoom = float.MaxValue;
@@ -3413,8 +3839,33 @@ public sealed unsafe class FaceMorphEngine
                     if (BrowStaticWeight(new Vector3(sp.x, yy, zz + off), out _) < 0.002f) { room = s * 0.0005f; break; }
                 }
                 if (room < minRoom) minRoom = room;
+                int rb = Mathf.Min(BrowBins - 1, (int)(Mathf.Abs(sp.x) / BrowBinW));
+                if (float.IsNaN(_browRoomBin[rb]) || room < _browRoomBin[rb]) _browRoomBin[rb] = room;
             }
             _browSideDown = Mathf.Clamp(minRoom, 0.001f, 0.03f);
+            FillBinsLinear(_browRoomBin);
+        }
+        for (int b = 0; b < BrowBins; b++)
+            _browRoomBin[b] = float.IsNaN(_browRoomBin[b]) ? _browSideDown : Mathf.Clamp(_browRoomBin[b], 0.001f, 0.03f);
+
+        // Lowering the brow: the shell slides over the lid skin (the crease and lashes are held), so its limit is the real gap
+        // between the brow's bottom edge and the lash line, not the tiny "skin weight room" the old skin-moving rig needed.
+        _browDropCap = _browSideDown * BrowRoomK;
+        if (_browShellCount > 0)
+        {
+            float minGap = float.MaxValue;
+            for (int k = 0; k < _browShellCount; k++)
+            {
+                float ax = Mathf.Abs(_browShellPts[k].x);
+                int lb = Mathf.Min(BrowBins - 1, (int)(ax / BrowBinW));
+                if (!_lashUpReal[lb]) continue; // brow tail past the eye corner: no lid below it to protect
+                float lash = BinCurve(_lashUpY, ax);
+                if (float.IsNaN(lash)) continue;
+                float gap = BinCurve(_browBot, ax) - lash;
+                if (gap > 0f && gap < minGap) minGap = gap;
+            }
+            if (minGap < float.MaxValue)
+                _browDropCap = Mathf.Clamp(minGap * 0.55f, _browDropCap, 0.009f);
         }
 
         // 6. Fold-check triangles: front-facing head skin triangles touching the brow field
@@ -3450,7 +3901,7 @@ public sealed unsafe class FaceMorphEngine
         _browTopY = _browShellCount > 0 ? topMax : _browMaxY;
         Plugin.Log.LogInfo(
             $"[FaceMorph] Brow rig: shell verts={_browShellCount}, |x|={_browShellInnerX * 1000f:F1}..{_browShellOuterX * 1000f:F1}mm, " +
-            $"y=eye{(botMin - _eyeMid.y) * 1000f:+0.0;-0.0}..{(topMax - _eyeMid.y) * 1000f:+0.0;-0.0}mm, roomDown={_browSideDown * 1000f:F1}mm, " +
+            $"y=eye{(botMin - _eyeMid.y) * 1000f:+0.0;-0.0}..{(topMax - _eyeMid.y) * 1000f:+0.0;-0.0}mm, roomDown={_browSideDown * 1000f:F1}mm, dropCap={_browDropCap * 1000f:F1}mm, " +
             $"lidHoldE0={_browHoldE0:F2}, roiVerts={roiVerts}, foldTris={_browFoldArea0.Length}, hf={_hfNx}x{_hfNy}, " +
             $"lashRoots={_lashRootPts.Length}, lidHold={_lidHoldEnd * 1000f:F1}mm.");
     }
@@ -3743,24 +4194,33 @@ public sealed unsafe class FaceMorphEngine
     /// </summary>
     private void BuildFollowers()
     {
-        foreach (var fm in _meshes) { fm.FollowIdx = null; fm.FollowW = null; }
+        foreach (var fm in _meshes) { fm.FollowIdx = null; fm.FollowW = null; fm.FollowTri = null; fm.FollowBary = null; fm.FollowOff = null; }
+        _skinGrid = null;
+        _skinTriStart = Array.Empty<int>();
+        _skinTriList = Array.Empty<int>();
         var hm = _headMesh;
         if (hm == null) return;
         const float cell = 0.007f;
         float invCell = 1f / cell;
         var grid = new Dictionary<long, List<int>>(4096);
         long Key(int x, int y, int z) => ((long)(x + 1048576) << 42) | ((long)(y + 1048576) << 21) | (long)(z + 1048576);
+        Vector3 skinMin = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+        Vector3 skinMax = new Vector3(float.MinValue, float.MinValue, float.MinValue);
         for (int v = 0; v < hm.VertCount; v++)
         {
             if (hm.Kinds[v] != VertKind.Skin) continue;
             Vector3 p = hm.CanonPositions[v];
+            skinMin = Vector3.Min(skinMin, p);
+            skinMax = Vector3.Max(skinMax, p);
             long k = Key(Mathf.FloorToInt(p.x * invCell), Mathf.FloorToInt(p.y * invCell), Mathf.FloorToInt(p.z * invCell));
             if (!grid.TryGetValue(k, out var list)) { list = new List<int>(8); grid[k] = list; }
             list.Add(v);
         }
         if (grid.Count == 0) return;
+        _skinGrid = grid;
+        BuildSkinTriangleAdjacency(hm);
 
-        int total = 0;
+        int total = 0, triFollow = 0;
         foreach (var fm in _meshes)
         {
             for (int i = 0; i < fm.VertCount; i++)
@@ -3768,26 +4228,40 @@ public sealed unsafe class FaceMorphEngine
                 VertKind kind = fm.Kinds[i];
                 bool lash = kind == VertKind.Eyelash;
                 if (!lash && kind != VertKind.Beard && kind != VertKind.Hair) continue;
-                float maxD = lash ? 0.014f : 0.008f;
+                // Lashes 14mm, hair 35mm (rides the scalp), beard 10mm (clearance guard; displacement follow ends at 8mm)
+                bool hair = kind == VertKind.Hair;
+                float maxD = lash ? 0.014f : hair ? HairRideMax : HairGuardRange;
                 Vector3 p = fm.CanonPositions[i];
+                if (p.x < skinMin.x - maxD || p.y < skinMin.y - maxD || p.z < skinMin.z - maxD ||
+                    p.x > skinMax.x + maxD || p.y > skinMax.y + maxD || p.z > skinMax.z + maxD)
+                    continue; // long hair far below / beside the head: cheap reject
                 int cx = Mathf.FloorToInt(p.x * invCell), cy = Mathf.FloorToInt(p.y * invCell), cz = Mathf.FloorToInt(p.z * invCell);
                 int r = Mathf.CeilToInt(maxD * invCell);
                 float best = maxD * maxD; int bestV = -1;
-                for (int dx = -r; dx <= r; dx++)
-                    for (int dy = -r; dy <= r; dy++)
-                        for (int dz = -r; dz <= r; dz++)
-                        {
-                            if (!grid.TryGetValue(Key(cx + dx, cy + dy, cz + dz), out var list)) continue;
-                            for (int q = 0; q < list.Count; q++)
+                // Expanding shells of cells: stop once the nearest hit is closer than the next shell can be
+                for (int ring = 0; ring <= r; ring++)
+                {
+                    if (bestV >= 0 && best <= ((ring - 1) * cell) * ((ring - 1) * cell)) break;
+                    for (int dx = -ring; dx <= ring; dx++)
+                        for (int dy = -ring; dy <= ring; dy++)
+                            for (int dz = -ring; dz <= ring; dz++)
                             {
-                                float d2 = (hm.CanonPositions[list[q]] - p).sqrMagnitude;
-                                if (d2 < best) { best = d2; bestV = list[q]; }
+                                if (Mathf.Max(Mathf.Abs(dx), Mathf.Max(Mathf.Abs(dy), Mathf.Abs(dz))) != ring) continue;
+                                if (!grid.TryGetValue(Key(cx + dx, cy + dy, cz + dz), out var list)) continue;
+                                for (int q = 0; q < list.Count; q++)
+                                {
+                                    float d2 = (hm.CanonPositions[list[q]] - p).sqrMagnitude;
+                                    if (d2 < best) { best = d2; bestV = list[q]; }
+                                }
                             }
-                        }
+                }
                 if (bestV < 0) continue;
                 float d = Mathf.Sqrt(best);
-                float w = lash ? SmoothStep(0.014f, 0.003f, d) : SmoothStep(0.008f, 0.002f, d);
-                if (w <= 1e-4f) continue;
+                float w = lash ? SmoothStep(0.014f, 0.003f, d)
+                    : hair ? SmoothStep(HairRideMax, HairRideFull, d)
+                    : SmoothStep(0.008f, 0.002f, d);
+                if (w <= 1e-4f) w = 0f;
+                if (w <= 0f && lash) continue;
                 if (fm.FollowIdx == null)
                 {
                     fm.FollowIdx = new int[fm.VertCount];
@@ -3796,10 +4270,67 @@ public sealed unsafe class FaceMorphEngine
                 }
                 fm.FollowIdx[i] = bestV;
                 fm.FollowW[i] = w;
-                total++;
+                if (w > 0f) total++;
+
+                // Hair / beard within 10mm of the skin (scalp caps, hairline shading, side hair over the temples, sideburns):
+                // ride the skin triangle under it and never get closer to it than at bind, so ANY slider that pushes the skin
+                // outwards (eye size / spacing / depth / socket, temples, brows ...) pushes the hair out with it.
+                float attachRange = hair ? HairRideMax : HairGuardRange;
+                if (!lash && d <= attachRange &&
+                    ClosestSkinTriangle(p, bestV, hm.CanonPositions, out int ft, out Vector3 fb, out _))
+                {
+                    var hIdx = hm.Indices;
+                    Vector3 n = OutwardTriNormal(hIdx[ft], hIdx[ft + 1], hIdx[ft + 2], hm.CanonPositions);
+                    Vector3 foot = hm.CanonPositions[hIdx[ft]] * fb.x + hm.CanonPositions[hIdx[ft + 1]] * fb.y + hm.CanonPositions[hIdx[ft + 2]] * fb.z;
+                    float off = n == Vector3.zero ? -1f : Vector3.Dot(p - foot, n);
+                    if (off > 0f && off <= attachRange)
+                    {
+                        if (fm.FollowTri == null)
+                        {
+                            fm.FollowTri = new int[fm.VertCount];
+                            fm.FollowBary = new Vector3[fm.VertCount];
+                            fm.FollowOff = new float[fm.VertCount];
+                            for (int k2 = 0; k2 < fm.VertCount; k2++) fm.FollowTri[k2] = -1;
+                        }
+                        fm.FollowTri[i] = ft;
+                        fm.FollowBary[i] = fb;
+                        fm.FollowOff[i] = off;
+                        triFollow++;
+                    }
+                }
             }
         }
-        Plugin.Log.LogInfo($"[FaceMorph] Skin followers: {total} lash/beard/hair vertices ride on the head skin.");
+        Plugin.Log.LogInfo($"[FaceMorph] Skin followers: {total} lash/beard/hair vertices ride on the head skin ({triFollow} hair/beard kept above skin triangles).");
+    }
+
+    private void BuildSkinTriangleAdjacency(FaceMeshData hm)
+    {
+        int vc = hm.VertCount;
+        var idx = hm.Indices;
+        int triCount = idx.Length / 3;
+        var counts = new int[vc + 1];
+        for (int t = 0; t < triCount; t++)
+        {
+            int a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            if (a >= vc || b >= vc || c >= vc) continue;
+            if (hm.Kinds[a] != VertKind.Skin || hm.Kinds[b] != VertKind.Skin || hm.Kinds[c] != VertKind.Skin) continue;
+            counts[a]++; counts[b]++; counts[c]++;
+        }
+        var start = new int[vc + 1];
+        for (int v = 0; v < vc; v++) start[v + 1] = start[v] + counts[v];
+        var list = new int[start[vc]];
+        var fill = new int[vc];
+        for (int t = 0; t < triCount; t++)
+        {
+            int a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            if (a >= vc || b >= vc || c >= vc) continue;
+            if (hm.Kinds[a] != VertKind.Skin || hm.Kinds[b] != VertKind.Skin || hm.Kinds[c] != VertKind.Skin) continue;
+            list[start[a] + fill[a]++] = t * 3;
+            list[start[b] + fill[b]++] = t * 3;
+            list[start[c] + fill[c]++] = t * 3;
+        }
+        _skinTriStart = start;
+        _skinTriList = list;
     }
 
     /// <summary>Skin anchors in front of the front teeth (bind gap 0..8mm) for the teeth clearance bound.</summary>

@@ -64,7 +64,32 @@ public sealed unsafe class SculptEngine
     public SculptBrushType ActiveBrush { get; set; } = SculptBrushType.Inflate;
     public SculptFalloff Falloff { get; set; } = SculptFalloff.Smooth;
     public float BrushRadius { get; set; } = 0.032f;
-    public float BrushStrength { get; set; } = 0.008f;
+    /// <summary>Intensity of the ACTIVE brush. Each brush remembers its own (Inflate/Deflate start at 1%: they build up fast).</summary>
+    public float BrushStrength
+    {
+        get => GetBrushStrength(ActiveBrush);
+        set => _brushStrengths[(int)ActiveBrush] = value;
+    }
+    public const float MinBrushStrength = 0.001f;   // = 1% in the UI
+    public const float StandardBrushStrength = 0.008f;
+    private readonly float[] _brushStrengths = CreateDefaultBrushStrengths();
+
+    public static float DefaultBrushStrength(SculptBrushType brush) =>
+        brush == SculptBrushType.Inflate || brush == SculptBrushType.Deflate ? MinBrushStrength : StandardBrushStrength;
+
+    private static float[] CreateDefaultBrushStrengths()
+    {
+        var values = (SculptBrushType[])Enum.GetValues(typeof(SculptBrushType));
+        var arr = new float[values.Length];
+        foreach (var b in values) arr[(int)b] = DefaultBrushStrength(b);
+        return arr;
+    }
+
+    public float GetBrushStrength(SculptBrushType brush)
+    {
+        int i = (int)brush;
+        return i >= 0 && i < _brushStrengths.Length ? _brushStrengths[i] : StandardBrushStrength;
+    }
     public bool SymmetryX { get; set; } = true;
     public bool LockNeckSeam { get; set; } = false;
     public bool ShowWireframe { get; set; } = false;
@@ -185,6 +210,19 @@ public sealed unsafe class SculptEngine
     private bool _headWorldValid;
     private bool _bodyWorldValid;
     private bool _reskinnedThisFrame;
+    private bool _strokeChangedGeometry;
+
+    // Cached brush-footprint normal for the surface-conforming brush ring
+    private Vector3 _brushAvgNormal = Vector3.up;
+    private Vector3 _brushNormalCenter = new Vector3(float.NaN, 0f, 0f);
+    private float _brushNormalRadius = -1f;
+    private int _brushNormalVersion = int.MinValue;
+    private bool _brushNormalIsBody;
+
+    /// <summary>Bumped whenever head/body world positions are re-skinned (lets the overlay skip redundant rebuilds).</summary>
+    public int GeometryVersion { get; private set; }
+    /// <summary>Bumped whenever any mask value changes (lets the overlay cache its masked-triangle list).</summary>
+    public int MaskVersion { get; private set; }
     private Vector3 _lastRaycastMouse = new Vector3(float.NaN, float.NaN, 0f);
     private Vector3 _lastRaycastCamPos = new Vector3(float.NaN, float.NaN, 0f);
     private Quaternion _lastRaycastCamRot = Quaternion.identity;
@@ -399,6 +437,7 @@ public sealed unsafe class SculptEngine
             _currentNormals = new Vector3[vc];
             _currentTangents = new Vector3[vc];
             _mask = new float[vc];
+            MaskVersion++;
             _neckLocked = new bool[vc];
             _headOpenBoundary = new bool[vc];
             _boneWeights = new PackedBonesWeights[vc];
@@ -591,6 +630,7 @@ public sealed unsafe class SculptEngine
             _bodyMorphedLocalPositions = new Vector3[bvc];
             _bodyCurrentNormals = new Vector3[bvc];
             _bodyMask = new float[bvc];
+            MaskVersion++;
             _bodySeamLocked = new bool[bvc];
             _bodyBoneWeights = new PackedBonesWeights[bvc];
             _bodyWorldPositions = new Vector3[bvc];
@@ -1105,6 +1145,34 @@ public sealed unsafe class SculptEngine
         return changed;
     }
 
+    /// <summary>
+    /// +1 if Cross(b - a, c - a) of a skinned world triangle points out of the surface (Unity's standard clockwise
+    /// front faces), -1 if the mesh/skin is mirrored. Sampled against the authored normals so overlay back-face
+    /// culling stays correct even for flipped rigs.
+    /// </summary>
+    public int ComputeWorldWindingSign(bool body)
+    {
+        ushort[] idx = body ? _bodyIndices : _indices;
+        Vector3[] wp = body ? _bodyWorldPositions : _skinnedWorldPositions;
+        int vc = body ? _bodyVertCount : _vertexCount;
+        float3x4[] bones = body ? _bodySkinBones : _skinBones;
+        if (idx == null || wp == null || bones == null || bones.Length == 0 || (body ? _bodyCurrentNormals : _currentNormals) == null)
+            return 1;
+
+        int triCount = idx.Length / 3;
+        int step = Mathf.Max(1, triCount / 96);
+        float sum = 0f;
+        for (int t = 0; t < triCount; t += step)
+        {
+            int a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            if (a >= vc || b >= vc || c >= vc) continue;
+            Vector3 fn = Vector3.Cross(wp[b] - wp[a], wp[c] - wp[a]);
+            Vector3 vn = body ? ComputeBodyWorldNormal(a, bones.Length) : ComputeHeadWorldNormal(a, bones.Length);
+            sum += Mathf.Sign(Vector3.Dot(fn, vn));
+        }
+        return sum < 0f ? -1 : 1;
+    }
+
     private Vector3 ComputeHeadWorldNormal(int vertIdx, int boneCount)
     {
         float3x4 m = ComputeHeadSkin3x4(vertIdx, boneCount);
@@ -1188,6 +1256,7 @@ public sealed unsafe class SculptEngine
             return;
 
         _reskinnedThisFrame = true;
+        GeometryVersion++;
         float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
         float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
 
@@ -1387,6 +1456,7 @@ public sealed unsafe class SculptEngine
             return;
 
         _reskinnedThisFrame = true;
+        GeometryVersion++;
         float minX = float.MaxValue, minY = float.MaxValue, minZ = float.MaxValue;
         float maxX = float.MinValue, maxY = float.MinValue, maxZ = float.MinValue;
 
@@ -1491,6 +1561,90 @@ public sealed unsafe class SculptEngine
         float halfFovRad = cam.fieldOfView * 0.5f * Mathf.Deg2Rad;
         float pixelsPerMeter = (Screen.height * 0.5f) / Mathf.Max(0.001f, dist * Mathf.Tan(halfFovRad));
         return Mathf.Clamp(BrushRadius * pixelsPerMeter, 8f, 340f);
+    }
+
+    /// <summary>
+    /// World-space center + surface normal for drawing the brush ring flat on the surface (ZBrush-style).
+    /// The normal is averaged over the brush footprint (sparse, cached) so the ring glides smoothly instead of
+    /// jittering on individual triangles. mirror = the symmetry ring.
+    /// </summary>
+    public bool TryGetBrushSurfaceFrame(bool mirror, out Vector3 center, out Vector3 normal)
+    {
+        center = default;
+        normal = default;
+        if (!_hasHit) return false;
+        if (mirror && !SymmetryX) return false;
+
+        if (_brushNormalVersion != GeometryVersion ||
+            Mathf.Abs(_brushNormalRadius - BrushRadius) > 1e-5f ||
+            (_brushNormalCenter - _hitWorldPos).sqrMagnitude > 1e-10f ||
+            _brushNormalIsBody != _lastHitIsBody)
+        {
+            _brushNormalVersion = GeometryVersion;
+            _brushNormalRadius = BrushRadius;
+            _brushNormalCenter = _hitWorldPos;
+            _brushNormalIsBody = _lastHitIsBody;
+            _brushAvgNormal = ComputeAveragedSurfaceNormal(_hitWorldPos, BrushRadius, _lastHitIsBody, _hitWorldNormal);
+        }
+
+        if (mirror)
+        {
+            center = _mirrorWorldPos;
+            normal = MirrorWorldDir(_brushAvgNormal);
+        }
+        else
+        {
+            center = _hitWorldPos;
+            normal = _brushAvgNormal;
+        }
+        return normal.sqrMagnitude > 1e-8f;
+    }
+
+    private Vector3 ComputeAveragedSurfaceNormal(Vector3 center, float radius, bool body, Vector3 fallback)
+    {
+        const int MaxSamples = 160;
+        var chunks = body ? _bodyChunks : _headChunks;
+        Vector3[] wp = body ? _bodyWorldPositions : _skinnedWorldPositions;
+        int bc = body ? (_bodySkinBones?.Length ?? 0) : (_skinBones?.Length ?? 0);
+        if (chunks == null || chunks.Length == 0 || wp == null || bc == 0) return fallback;
+
+        float r2 = radius * radius;
+
+        // Pass 1: count vertices inside the footprint (cheap distance checks only).
+        int inside = 0;
+        for (int c = 0; c < chunks.Length; c++)
+        {
+            var ch = chunks[c];
+            if (PointToAabbDistSq(center, ch.Min, ch.Max) > r2) continue;
+            var verts = ch.VertIndices;
+            for (int k = 0; k < verts.Length; k++)
+                if ((wp[verts[k]] - center).sqrMagnitude <= r2) inside++;
+        }
+        if (inside == 0) return fallback;
+
+        // Pass 2: evenly spaced subset, falloff-weighted skinned normals.
+        int stride = Mathf.Max(1, inside / MaxSamples);
+        int seen = 0;
+        Vector3 sum = Vector3.zero;
+        for (int c = 0; c < chunks.Length; c++)
+        {
+            var ch = chunks[c];
+            if (PointToAabbDistSq(center, ch.Min, ch.Max) > r2) continue;
+            var verts = ch.VertIndices;
+            for (int k = 0; k < verts.Length; k++)
+            {
+                int i = verts[k];
+                float d2 = (wp[i] - center).sqrMagnitude;
+                if (d2 > r2) continue;
+                if ((seen++ % stride) != 0) continue;
+                float w = 1f - d2 / r2;
+                sum += (body ? ComputeBodyWorldNormal(i, bc) : ComputeHeadWorldNormal(i, bc)) * w;
+            }
+        }
+        if (sum.sqrMagnitude < 1e-10f) return fallback;
+        Vector3 n = sum.normalized;
+        // Keep the same side as the exact hit normal (degenerate footprints, thin features).
+        return Vector3.Dot(n, fallback) < 0f && fallback.sqrMagnitude > 1e-8f ? fallback : n;
     }
 
     public bool TryGetMirrorScreenPoint(out Vector2 screenPt)
@@ -1704,9 +1858,17 @@ public sealed unsafe class SculptEngine
             }
         }
 
-        _mirrorWorldPos = bestD2 < float.MaxValue
-            ? (bestIsBody ? _bodyWorldPositions[bestV] : _skinnedWorldPositions[bestV])
-            : mirrorTarget;
+        // Exact mirrored point pressed onto the surface (tangent plane of the nearest vertex). Snapping to the vertex itself
+        // made the symmetry ring hop from vertex to vertex while the main ring glides with the mouse.
+        _mirrorWorldPos = mirrorTarget;
+        if (bestD2 < float.MaxValue)
+        {
+            Vector3 vp = bestIsBody ? _bodyWorldPositions[bestV] : _skinnedWorldPositions[bestV];
+            Vector3 vn = Vector3.zero;
+            if (bestIsBody && _bodySkinBones != null && _bodySkinBones.Length > 0) vn = ComputeBodyWorldNormal(bestV, _bodySkinBones.Length);
+            else if (!bestIsBody && _skinBones != null && _skinBones.Length > 0) vn = ComputeHeadWorldNormal(bestV, _skinBones.Length);
+            _mirrorWorldPos = vn.sqrMagnitude > 0.5f ? mirrorTarget - vn * Vector3.Dot(mirrorTarget - vp, vn) : vp;
+        }
     }
 
     public string GetEffectiveBrushLabel()
@@ -1762,11 +1924,20 @@ public sealed unsafe class SculptEngine
     private void BeginStroke(Camera cam)
     {
         _isStroking = true;
-        _strokeStartSnapshot = CaptureSparseDeltas();
         _movePrevWorldPos = _hitWorldPos;
 
         var (brush, inverted) = ResolveEffectiveBrush();
-        if (brush == SculptBrushType.Move)
+        // Mask strokes never move vertices: no undo snapshot, no mesh rebuild/GPU upload, no re-skin.
+        _strokeChangedGeometry = false;
+        _strokeStartSnapshot = IsMaskBrush(brush) ? null : CaptureSparseDeltas();
+        if (IsMaskBrush(brush))
+        {
+            float dtMask = Mathf.Clamp(Time.unscaledDeltaTime * 45f, 0.35f, 1.5f);
+            ApplyBrushAtWorld(brush, inverted, _hitWorldPos, _hitWorldNormal, dtMask);
+            if (SymmetryX)
+                ApplyBrushAtWorld(brush, inverted, MirrorWorldPoint(_hitWorldPos), MirrorWorldDir(_hitWorldNormal), dtMask);
+        }
+        else if (brush == SculptBrushType.Move)
         {
             _moveGrabbed.Clear();
             _moveGrabbedMirror.Clear();
@@ -1775,9 +1946,11 @@ public sealed unsafe class SculptEngine
             CollectVerticesInWorldRadius(_hitWorldPos, _moveGrabbed, _moveGrabbedBody);
             if (SymmetryX)
                 CollectVerticesInWorldRadius(MirrorWorldPoint(_hitWorldPos), _moveGrabbedMirror, _moveGrabbedBodyMirror);
+            _strokeChangedGeometry = true;
         }
         else
         {
+            _strokeChangedGeometry = true;
             float dtScale = Mathf.Clamp(Time.unscaledDeltaTime * 45f, 0.35f, 1.5f);
             ApplyBrushAtWorld(brush, inverted, _hitWorldPos, _hitWorldNormal, dtScale);
             if (SymmetryX)
@@ -1801,7 +1974,7 @@ public sealed unsafe class SculptEngine
                 _movePrevWorldPos = curWorld;
                 _hitWorldPos = curWorld;
 
-                float strengthScale = Mathf.Clamp(BrushStrength / 0.008f, 0.25f, 2.5f);
+                float strengthScale = Mathf.Clamp(GetBrushStrength(SculptBrushType.Move) / StandardBrushStrength, 0.25f, 2.5f);
                 Vector3 worldDelta = inverted
                     ? _hitWorldNormal * ((Vector3.Dot(rawDelta, cam.transform.up) + Vector3.Dot(rawDelta, cam.transform.right) * 0.5f) * strengthScale)
                     : rawDelta * strengthScale;
@@ -1830,10 +2003,17 @@ public sealed unsafe class SculptEngine
                 UpdateMirrorWorldPoint();
 
                 float dtScale = Mathf.Clamp(Time.unscaledDeltaTime * 35f, 0.25f, 1.6f);
+                bool maskOnly = IsMaskBrush(brush);
+                // Modifier changed mid-stroke (e.g. Ctrl released): snapshot before the first geometry edit so it stays undoable.
+                if (!maskOnly && _strokeStartSnapshot == null)
+                    _strokeStartSnapshot = CaptureSparseDeltas();
+
                 ApplyBrushAtWorld(brush, inverted, _hitWorldPos, _hitWorldNormal, dtScale);
                 if (SymmetryX)
                     ApplyBrushAtWorld(brush, inverted, MirrorWorldPoint(_hitWorldPos), MirrorWorldDir(_hitWorldNormal), dtScale);
 
+                if (maskOnly) return;
+                _strokeChangedGeometry = true;
                 WeldNeckSeamWorldSpace();
                 RebuildPositionsNormalsAndUpload();
                 UpdateSkinnedWorldMesh();
@@ -1863,8 +2043,13 @@ public sealed unsafe class SculptEngine
             _strokeStartSnapshot = null;
         }
 
-        SyncDeltasToActiveState();
+        if (_strokeChangedGeometry)
+            SyncDeltasToActiveState();
+        _strokeChangedGeometry = false;
     }
+
+    private static bool IsMaskBrush(SculptBrushType brush) =>
+        brush == SculptBrushType.MaskAdd || brush == SculptBrushType.MaskSubtract;
 
     private void CollectVerticesInWorldRadius(Vector3 centerWorld, List<(int, float)> headTarget, List<(int, float)> bodyTarget)
     {
@@ -1991,7 +2176,8 @@ public sealed unsafe class SculptEngine
     private void ApplyBrushAtWorld(SculptBrushType brush, bool inverted, Vector3 centerWorld, Vector3 normalWorld, float dtScale)
     {
         float r2 = BrushRadius * BrushRadius;
-        float strength = BrushStrength * dtScale;
+        // Strength of the brush actually applied (Shift quick-smooth uses Smooth's own intensity, not the active brush's).
+        float strength = GetBrushStrength(brush) * dtScale;
         int hbc = _skinBones != null ? _skinBones.Length : 0;
         bool lockSeam = EffectiveLockNeckSeam;
         int stamp = NextBrushStamp();
@@ -2175,6 +2361,8 @@ public sealed unsafe class SculptEngine
             }
         }
 
+        if (IsMaskBrush(brush))
+            MaskVersion++;
         if (brush == SculptBrushType.MaskSubtract)
             RecomputeHasAnyMasked();
     }
@@ -2687,6 +2875,7 @@ public sealed unsafe class SculptEngine
         if (_mask != null) Array.Clear(_mask, 0, _vertexCount);
         if (_bodyMask != null) Array.Clear(_bodyMask, 0, _bodyVertCount);
         _hasAnyMasked = false;
+        MaskVersion++;
     }
 
     public void InvertMask()
@@ -2701,6 +2890,7 @@ public sealed unsafe class SculptEngine
             for (int ri = 0; ri < _bodyRegionVerts.Length; ri++)
                 _bodyMask[_bodyRegionVerts[ri]] = 1f - _bodyMask[_bodyRegionVerts[ri]];
         }
+        MaskVersion++;
         RecomputeHasAnyMasked();
     }
 
