@@ -152,8 +152,13 @@ public sealed class NativePanels
             if (found == null || Plugin.Bones.FindMatchingBones(found).Count == 0) return;
             var g = found;
             float cur = Plugin.Bones.GetGroupUniformScale(state, g);
+            bool reMorph = g.Id == "Waist" || g.Id == "UpperArms" || g.Id == "Forearms" || g.Id == "Thighs" || g.Id == "Calves";   // these sliders have a body-morph taper that follows them
             NativeUIStyle.CreateSliderRow(host, g.Label, 0.50f, 1.75f, cur, 1.0f,
-                v => Plugin.Bones.SetGroupScale(Plugin.ActiveState, g, v), displayAsPercentInt: true);
+                v =>
+                {
+                    Plugin.Bones.SetGroupScale(Plugin.ActiveState, g, v);
+                    if (reMorph) Plugin.BodyMorphs.ApplyAll(ctx, Plugin.ActiveState);
+                }, displayAsPercentInt: true);
         }
 
         // 1. General
@@ -165,6 +170,7 @@ public sealed class NativePanels
             {
                 Plugin.ActiveState.BodyFat = v;
                 Plugin.Bones.ApplyBodyFatBlendshape(ctx, v);
+                Plugin.BodyMorphs.ApplyAll(ctx, Plugin.ActiveState);   // fat also thickens the upper arms (taper)
             }, displayAsPercentInt: true);
 
         // 2. Head & Neck
@@ -427,6 +433,8 @@ public sealed class NativePanels
                 }
                 RefreshRowLabel("b:" + rawBone);
                 if (!string.IsNullOrEmpty(mirName)) RefreshRowLabel("b:" + mirName);
+                if (BoneTransformEngine.HasGirthTaper(rawBone))
+                    Plugin.BodyMorphs.ApplyAll(ctx, st);
             }
 
             // -----------------------------------------------------------------
@@ -577,6 +585,8 @@ public sealed class NativePanels
                             Plugin.ActiveState.BoneTransforms.Remove(rawBone);
                             string mir = _mirrorIndividualBones ? Plugin.Bones.FindMirrorBone(rawBone) : null;
                             if (!string.IsNullOrEmpty(mir)) Plugin.ActiveState.BoneTransforms.Remove(mir);
+                            if (BoneTransformEngine.HasGirthTaper(rawBone))
+                                Plugin.BodyMorphs.ApplyAll(ctx, Plugin.ActiveState);
                             RepopulateRow(rowKey);                       // in place: zero scroll jump
                             if (!string.IsNullOrEmpty(mir)) RefreshRowLabel("b:" + mir);
                         }, 12f);

@@ -403,6 +403,16 @@ public sealed class BoneTransformEngine
             if (group.Id == "Waist" && (lower.Contains("spine2") || lower.Contains("spine_03")))
                 continue;
 
+            // Head / Hands / Feet scale their whole sub-tree from the root bone ONLY. "lefthand" also matched
+            // LeftHandThumb1, LeftHandIndex2, ... so every finger joint was scaled a SECOND time around its own pivot
+            // (175% -> ~306% per joint) and the finger segments overlapped.
+            if (group.Mode == ProportionScaleMode.Hierarchical)
+            {
+                var role = ClassifyRole(b);
+                if (role != AnatomicalRole.Head && role != AnatomicalRole.Hand && role != AnatomicalRole.Foot)
+                    continue;
+            }
+
             foreach (string pat in group.BonePatterns)
             {
                 if (pat == "spine" ? (lower == "spine" || lower.EndsWith(":spine")) : lower.Contains(pat))
@@ -413,6 +423,152 @@ public sealed class BoneTransformEngine
             }
         }
         return matches;
+    }
+
+    /// <summary>
+    /// User scale of the lower (Spine) and mid (Spine1) waist bones expressed in the character frame as
+    /// (width, height, depth). Used by BodyMorphEngine to taper the waist smoothly into the pelvis.
+    /// </summary>
+    public void GetWaistScales(RaceMenuState state, out Vector3 lower, out Vector3 mid)
+    {
+        lower = Vector3.one;
+        mid = Vector3.one;
+        if (state?.BoneTransforms == null || state.BoneTransforms.Count == 0) return;
+        for (int i = 0; i < _boneMeta.Length; i++)
+        {
+            var meta = _boneMeta[i];
+            if (meta.Role != AnatomicalRole.LowerSpine && meta.Role != AnatomicalRole.MidSpine) continue;
+            if (string.IsNullOrEmpty(meta.Name) || !state.BoneTransforms.TryGetValue(meta.Name, out var e) || e == null) continue;
+            Vector3 s = e.Scale;
+            var whd = new Vector3(GetAxis(s, meta.WidthAxis), GetAxis(s, meta.HeightAxis), GetAxis(s, meta.DepthAxis));
+            if (meta.Role == AnatomicalRole.LowerSpine) lower = whd;
+            else mid = whd;
+        }
+    }
+
+    /// <summary>
+    /// Total girth multiplier the skeleton applies to the left / right UPPER-ARM bone (user Upper Arms / Individual
+    /// Bones girth x Body Fat girth). BodyMorphEngine uses it to taper that girth toward the shoulder and the elbow.
+    /// </summary>
+    public float GetUpperArmGirth(RaceMenuState state, bool left)
+    {
+        if (state == null) return 1f;
+        float fat = Mathf.Clamp(state.BodyFat, -0.50f, 1.00f);
+        float fatG = Mathf.Abs(fat) > 0.001f ? Mathf.Clamp(1f + 0.38f * fat, 0.35f, 2.5f) : 1f;
+        float user = 1f;
+        var want = left ? AnatomicalRole.UpperArmL : AnatomicalRole.UpperArmR;
+        if (state.BoneTransforms != null && state.BoneTransforms.Count > 0)
+        {
+            for (int i = 0; i < _boneMeta.Length; i++)
+            {
+                var meta = _boneMeta[i];
+                if (meta.Role != want) continue;
+                if (string.IsNullOrEmpty(meta.Name) || !state.BoneTransforms.TryGetValue(meta.Name, out var e) || e == null) break;
+                Vector3 s = e.Scale;
+                float a = meta.LengthAxis == 0 ? s.y : s.x;
+                float b = meta.LengthAxis == 2 ? s.y : s.z;
+                user = (a + b) * 0.5f;
+                break;
+            }
+        }
+        return user * fatG;
+    }
+
+    /// <summary>Total skeleton girth multiplier on the left / right FOREARM bone (user girth x Body Fat girth).</summary>
+    public float GetForearmGirth(RaceMenuState state, bool left)
+    {
+        if (state == null) return 1f;
+        float fat = Mathf.Clamp(state.BodyFat, -0.50f, 1.00f);
+        float fatG = Mathf.Abs(fat) > 0.001f ? Mathf.Clamp(1f + 0.22f * fat, 0.35f, 2.5f) : 1f;
+        float user = 1f;
+        if (state.BoneTransforms != null && state.BoneTransforms.Count > 0)
+        {
+            for (int i = 0; i < _boneMeta.Length; i++)
+            {
+                var meta = _boneMeta[i];
+                if (meta.Role != AnatomicalRole.Forearm || IsLeftName(meta.Name) != left) continue;
+                if (string.IsNullOrEmpty(meta.Name) || !state.BoneTransforms.TryGetValue(meta.Name, out var e) || e == null) break;
+                Vector3 s = e.Scale;
+                float a = meta.LengthAxis == 0 ? s.y : s.x;
+                float b = meta.LengthAxis == 2 ? s.y : s.z;
+                user = (a + b) * 0.5f;
+                break;
+            }
+        }
+        return user * fatG;
+    }
+
+    /// <summary>Total skeleton girth multiplier on the left / right THIGH bone (user girth x Body Fat girth).</summary>
+    public float GetThighGirth(RaceMenuState state, bool left) => GetLimbGirth(state, AnatomicalRole.Thigh, left, 0.36f);
+
+    /// <summary>Total skeleton girth multiplier on the left / right CALF / shin bone (user girth x Body Fat girth).</summary>
+    public float GetCalfGirth(RaceMenuState state, bool left) => GetLimbGirth(state, AnatomicalRole.Calf, left, 0.20f);
+
+    private float GetLimbGirth(RaceMenuState state, AnatomicalRole role, bool left, float fatCoef)
+    {
+        if (state == null) return 1f;
+        float fat = Mathf.Clamp(state.BodyFat, -0.50f, 1.00f);
+        float fatG = Mathf.Abs(fat) > 0.001f ? Mathf.Clamp(1f + fatCoef * fat, 0.35f, 2.5f) : 1f;
+        float user = 1f;
+        if (state.BoneTransforms != null && state.BoneTransforms.Count > 0)
+        {
+            for (int i = 0; i < _boneMeta.Length; i++)
+            {
+                var meta = _boneMeta[i];
+                if (meta.Role != role || IsLeftName(meta.Name) != left) continue;
+                if (string.IsNullOrEmpty(meta.Name) || !state.BoneTransforms.TryGetValue(meta.Name, out var e) || e == null) break;
+                Vector3 s = e.Scale;
+                float a = meta.LengthAxis == 0 ? s.y : s.x;
+                float b = meta.LengthAxis == 2 ? s.y : s.z;
+                user = (a + b) * 0.5f;
+                break;
+            }
+        }
+        return user * fatG;
+    }
+
+    public static bool IsThighBoneName(string rawName, out bool left)
+    {
+        left = IsLeftName(rawName);
+        return ClassifyRole(rawName) == AnatomicalRole.Thigh;
+    }
+
+    public static bool IsCalfBoneName(string rawName, out bool left)
+    {
+        left = IsLeftName(rawName);
+        return ClassifyRole(rawName) == AnatomicalRole.Calf;
+    }
+
+    /// <summary>True for any bone whose girth has a body-morph taper (waist, arm and leg segments).</summary>
+    public static bool HasGirthTaper(string rawName)
+        => IsWaistBoneName(rawName) || IsUpperArmBoneName(rawName, out _) || IsForearmBoneName(rawName, out _) ||
+           IsThighBoneName(rawName, out _) || IsCalfBoneName(rawName, out _);
+
+    private static bool IsLeftName(string rawName)
+    {
+        string l = (rawName ?? "").ToLowerInvariant();
+        return l.Contains("left") || l.EndsWith("_l") || l.Contains("_l_");
+    }
+
+    /// <summary>True for the left / right forearm bone (LeftForeArm, lowerarm_l, ...).</summary>
+    public static bool IsForearmBoneName(string rawName, out bool left)
+    {
+        left = IsLeftName(rawName);
+        return ClassifyRole(rawName) == AnatomicalRole.Forearm;
+    }
+
+    /// <summary>True for the left / right upper-arm bone (LeftArm, upperarm_l, ...).</summary>
+    public static bool IsUpperArmBoneName(string rawName, out bool left)
+    {
+        var role = ClassifyRole(rawName);
+        left = role == AnatomicalRole.UpperArmL;
+        return role == AnatomicalRole.UpperArmL || role == AnatomicalRole.UpperArmR;
+    }
+
+    public static bool IsWaistBoneName(string rawName)
+    {
+        var role = ClassifyRole(rawName);
+        return role == AnatomicalRole.LowerSpine || role == AnatomicalRole.MidSpine;
     }
 
     public float GetGroupUniformScale(RaceMenuState state, ProportionGroup group)
@@ -485,6 +641,40 @@ public sealed class BoneTransformEngine
             entry.Scale = new SerializableVector3(next.x, next.y, next.z);
             if (entry.IsIdentity) state.BoneTransforms.Remove(b);
         }
+    }
+
+    /// <summary>
+    /// Repairs states saved before the Hands fix: the Hands slider also wrote its uniform scale onto every finger bone.
+    /// A finger entry whose scale is uniform and equal to its hand's scale (and has no offset) is that leftover - reset it.
+    /// </summary>
+    public int MigrateLegacyFingerScales(RaceMenuState state)
+    {
+        if (state?.BoneTransforms == null || state.BoneTransforms.Count == 0) return 0;
+        int fixedCount = 0;
+        var toReset = new List<string>();
+        foreach (var hand in state.BoneTransforms)
+        {
+            if (hand.Value == null || ClassifyRole(hand.Key) != AnatomicalRole.Hand) continue;
+            float h = hand.Value.Scale.x;
+            if (Mathf.Abs(h - 1f) < 1e-4f) continue;
+            foreach (var kv in state.BoneTransforms)
+            {
+                if (kv.Value == null || kv.Key.Length <= hand.Key.Length) continue;
+                if (!kv.Key.StartsWith(hand.Key, StringComparison.OrdinalIgnoreCase)) continue;
+                Vector3 s = kv.Value.Scale;
+                Vector3 o = kv.Value.PositionOffset;
+                if (o.sqrMagnitude > 1e-10f) continue;
+                if (Mathf.Abs(s.x - h) < 1e-4f && Mathf.Abs(s.y - h) < 1e-4f && Mathf.Abs(s.z - h) < 1e-4f)
+                    toReset.Add(kv.Key);
+            }
+        }
+        foreach (string k in toReset)
+        {
+            state.BoneTransforms.Remove(k);
+            fixedCount++;
+        }
+        if (fixedCount > 0) Plugin.Log.LogInfo($"[Bones] Removed {fixedCount} legacy finger scale(s) written by the old Hands slider.");
+        return fixedCount;
     }
 
     private static void SetAxisV(ref Vector3 v, int axis, float val)

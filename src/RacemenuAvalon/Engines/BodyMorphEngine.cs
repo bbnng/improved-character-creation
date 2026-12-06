@@ -143,6 +143,11 @@ public sealed unsafe class BodyMorphEngine
         public Vector3[] BaseNormals;
         public Vector3[] BaseTangents;
         public Vector3[] MorphDeltas;
+        // Part of MorphDeltas that only pre-compensates GPU bone scaling (taper corrections). It is real geometry but
+        // must be IGNORED for normals: measured in bind space (before the bone scale) it looks like a groove and
+        // drew a dark fold, while the final skinned surface is a smooth taper of the authored shape.
+        public Vector3[] NormalNeutral;
+        public bool HasNormalNeutral;
         public Vector3[] FinalPositions;
         public Vector3[] FinalNormals;
         public ushort[] Indices;
@@ -170,6 +175,16 @@ public sealed unsafe class BodyMorphEngine
         public float[] ArmWeightR;
         public float[] LegWeightL;
         public float[] LegWeightR;
+        public float[] WaistWeightLo;   // skin weight on the lower waist bone (Spine)
+        public float[] WaistWeightMid;  // skin weight on the mid waist bone (Spine1)
+        public float[] UpperArmWeightL; // skin weight on the left upper-arm bone (LeftArm) only
+        public float[] UpperArmWeightR;
+        public float[] ForearmWeightL;  // skin weight on the left forearm bone (LeftForeArm) only
+        public float[] ForearmWeightR;
+        public float[] ThighWeightL;    // skin weight on the left thigh bone (LeftUpLeg) only
+        public float[] ThighWeightR;
+        public float[] CalfWeightL;     // skin weight on the left calf / shin bone (LeftLeg) only
+        public float[] CalfWeightR;
         public bool[] VertDirty;
         public bool HasUploadedNonZero;
         public bool BodyHasMorph;       // body sliders produced a non-zero MorphDeltas on the last ApplyAll
@@ -381,6 +396,22 @@ public sealed unsafe class BodyMorphEngine
         float torsoG = Mathf.Clamp(state.UpperTorsoSize, 0.50f, 1.75f) - 1.0f;
         float chestG = Mathf.Clamp(state.ChestBustSize, 0.50f, 1.75f) - 1.0f;
         float gluteG = Mathf.Clamp(state.GlutesSize, 0.50f, 1.75f) - 1.0f;
+        Vector3 waistLo = Vector3.one, waistMid = Vector3.one;
+        Plugin.Bones?.GetWaistScales(state, out waistLo, out waistMid);
+        bool waistActive = (waistLo - Vector3.one).sqrMagnitude > 4e-6f || (waistMid - Vector3.one).sqrMagnitude > 4e-6f;
+        float uArmGL = Plugin.Bones != null ? Plugin.Bones.GetUpperArmGirth(state, true) : 1f;
+        float uArmGR = Plugin.Bones != null ? Plugin.Bones.GetUpperArmGirth(state, false) : 1f;
+        bool uArmActive = Mathf.Abs(uArmGL - 1f) > 0.002f || Mathf.Abs(uArmGR - 1f) > 0.002f;
+        float fArmGL = Plugin.Bones != null ? Plugin.Bones.GetForearmGirth(state, true) : 1f;
+        float fArmGR = Plugin.Bones != null ? Plugin.Bones.GetForearmGirth(state, false) : 1f;
+        bool fArmActive = Mathf.Abs(fArmGL - 1f) > 0.002f || Mathf.Abs(fArmGR - 1f) > 0.002f;
+        float thGL = Plugin.Bones != null ? Plugin.Bones.GetThighGirth(state, true) : 1f;
+        float thGR = Plugin.Bones != null ? Plugin.Bones.GetThighGirth(state, false) : 1f;
+        float cfGL = Plugin.Bones != null ? Plugin.Bones.GetCalfGirth(state, true) : 1f;
+        float cfGR = Plugin.Bones != null ? Plugin.Bones.GetCalfGirth(state, false) : 1f;
+        bool legActive = Mathf.Abs(thGL - 1f) > 0.002f || Mathf.Abs(thGR - 1f) > 0.002f ||
+                         Mathf.Abs(cfGL - 1f) > 0.002f || Mathf.Abs(cfGR - 1f) > 0.002f;
+        _fillActive = false;
 
         bool hasCustomMuscles = false;
         if (state.MuscleMorphs != null && state.MuscleMorphs.Count > 0)
@@ -391,13 +422,14 @@ public sealed unsafe class BodyMorphEngine
             }
         }
 
-        bool anyActive = Mathf.Abs(deltG) > 0.002f || Mathf.Abs(torsoG) > 0.002f || Mathf.Abs(chestG) > 0.002f || Mathf.Abs(gluteG) > 0.002f || hasCustomMuscles;
+        bool anyActive = Mathf.Abs(deltG) > 0.002f || Mathf.Abs(torsoG) > 0.002f || Mathf.Abs(chestG) > 0.002f || Mathf.Abs(gluteG) > 0.002f || hasCustomMuscles || waistActive || uArmActive || fArmActive || legActive;
 
         if (!anyActive && _meshes.Count == 0)
             return;
 
         if (!EnsureBound(ctx))
             return;
+        if (waistActive) BuildWaistFill(waistLo, waistMid);
 
         bool isFemale = ctx.CurrentGender == Gender.Female;
 
@@ -416,6 +448,8 @@ public sealed unsafe class BodyMorphEngine
 
             int vc = mm.VertCount;
             Array.Clear(mm.MorphDeltas, 0, vc);
+            if (mm.HasNormalNeutral) Array.Clear(mm.NormalNeutral, 0, vc);
+            mm.HasNormalNeutral = false;
             Array.Clear(mm.VertDirty, 0, vc);
 
             bool meshHasMorph = false;
@@ -450,6 +484,30 @@ public sealed unsafe class BodyMorphEngine
                     if (Mathf.Abs(gluteG) > 0.002f && _hasHips)
                         disp += EvalGlutes(wp, wn, gluteG);
 
+                    // 4b. WAIST -> PELVIS TAPER (Waist / Mid Spine bone scale blended down into the top of the hips)
+                    Vector3 neutral = Vector3.zero;
+                    if (waistActive && _waistBandValid)
+                    {
+                        disp += EvalWaistTaper(mm, i, wp, wn, waistLo, waistMid, out Vector3 waistCore);
+                        neutral += waistCore;
+                    }
+
+                    // 4c. ARM GIRTH PROFILE (upper arm + forearm solved together, elbow-aware)
+                    if (uArmActive || fArmActive)
+                    {
+                        Vector3 armD = EvalArmProfile(mm, i, wp, uArmGL, uArmGR, fArmGL, fArmGR);
+                        disp += armD;
+                        neutral += armD;
+                    }
+
+                    // 4d. LEG GIRTH PROFILE (thigh + calf solved together, knee- and ankle-aware)
+                    if (legActive)
+                    {
+                        Vector3 legD = EvalLegProfile(mm, i, wp, thGL, thGR, cfGL, cfGR);
+                        disp += legD;
+                        neutral += legD;
+                    }
+
                     // 5. GRANULAR ANATOMICAL MUSCLE REGIONS (47 isolated muscle groups)
                     if (activeMuscleCount > 0)
                     {
@@ -467,6 +525,11 @@ public sealed unsafe class BodyMorphEngine
                         mm.MorphDeltas[i] = mm.CanonToMesh.MultiplyVector(disp * protect);
                         mm.VertDirty[i] = true;
                         meshHasMorph = true;
+                        if (neutral.sqrMagnitude > 1e-12f)
+                        {
+                            mm.NormalNeutral[i] = mm.CanonToMesh.MultiplyVector(neutral * protect);
+                            mm.HasNormalNeutral = true;
+                        }
                     }
                 }
             }
@@ -535,46 +598,408 @@ public sealed unsafe class BodyMorphEngine
         return dir * (w * g * 0.056f);
     }
 
+    // ---- Thorax (rib cage) cross-section table, sampled from the real body surface ----
+    // Spine2 sits around the costal margin on this rig (~0.26 m above the hip joints, i.e. navel / lower-rib height),
+    // so anything anchored to it lands on the belly. The rib cage is instead located proportionally between the
+    // hip-joint line and the shoulder-joint line (same landmarks as the granular muscle catalog).
+    private const int ThxSlices = 24;
+    private const float ThxULo = 0.28f, ThxUHi = 1.04f;   // torso fraction (0 = hip joints, 1 = shoulder joints)
+    private readonly float[] _thxZc = new float[ThxSlices];
+    private readonly float[] _thxHw = new float[ThxSlices];
+    private readonly float[] _thxHd = new float[ThxSlices];
+    private float _thxYHJ, _thxT;
+    private bool _thxValid;
+
+    private void BuildThoraxTable()
+    {
+        _thxValid = false;
+        if (!_hasArmL || !_hasArmR) return;
+        float yArm = (_armPosL.y + _armPosR.y) * 0.5f;
+        float yHJ = _hasUpLegs ? (_upLegPosL.y + _upLegPosR.y) * 0.5f : (_hasHips ? _hipsPos.y - 0.06f : yArm - 0.50f);
+        float T = yArm - yHJ;
+        if (T < 0.30f || T > 0.80f) return;
+        float hs = Mathf.Clamp(Mathf.Abs(_armPosR.x - _armPosL.x) * 0.5f, 0.12f, 0.26f);
+        float spineZ = _hasSpine2 ? _spine2Pos.z : 0f;
+
+        for (int s = 0; s < ThxSlices; s++)
+        {
+            float u = Mathf.Lerp(ThxULo, ThxUHi, s / (float)(ThxSlices - 1));
+            float y = yHJ + u * T;
+            float zf = ProbeSurfaceZ(0f, y, 0, spineZ + 0.10f);
+            float zb = ProbeSurfaceZ(0f, y, 1, spineZ - 0.08f);
+            if (zf - zb < 0.08f) { zf = spineZ + 0.10f; zb = spineZ - 0.08f; }
+            float zc = (zf + zb) * 0.5f;
+            float xR = Mathf.Abs(ProbeSurfaceX(y, zc, 1f, hs * 0.80f));
+            float xL = Mathf.Abs(ProbeSurfaceX(y, zc, -1f, -hs * 0.80f));
+            float hw = Mathf.Clamp((xR + xL) * 0.5f, 0.08f, 0.30f);
+            _thxZc[s] = zc;
+            _thxHd[s] = (zf - zb) * 0.5f;
+            _thxHw[s] = hw;
+        }
+        _thxYHJ = yHJ;
+        _thxT = T;
+        _thxValid = true;
+    }
+
     private Vector3 EvalUpperTorso(Vector3 wp, Vector3 wn, float armW, float g)
     {
+        // Rib-cage "barrel" expansion: the chest grows outward all the way round (front, sides and - a bit less -
+        // the back), bounded below by the costal arch so the belly and the lower abdomen never move.
+        if (!_thxValid) return Vector3.zero;
         float torsoMask = 1f - Mathf.Clamp01(armW * 1.35f);
         if (torsoMask <= 0.001f) return Vector3.zero;
 
-        float frontOfSpine = Vector3.Dot(wp - _spine2Pos, _rigForward);
-        if (frontOfSpine <= 0.008f) return Vector3.zero;
-        float frontMask = SmoothStep(0.008f, 0.068f, frontOfSpine);
+        float u = (wp.y - _thxYHJ) / _thxT;
+        if (u <= 0.34f || u >= 1.02f) return Vector3.zero;
 
-        float fwdNorm = Vector3.Dot(wn, _rigForward);
-        float normalMask = SmoothStep(-0.08f, 0.22f, fwdNorm);
-        if (normalMask <= 0.001f) return Vector3.zero;
+        float fs = (u - ThxULo) / (ThxUHi - ThxULo) * (ThxSlices - 1);
+        int s0 = Mathf.Clamp(Mathf.FloorToInt(fs), 0, ThxSlices - 2);
+        float t = Mathf.Clamp01(fs - s0);
+        float zc = Mathf.Lerp(_thxZc[s0], _thxZc[s0 + 1], t);
+        float hw = Mathf.Lerp(_thxHw[s0], _thxHw[s0 + 1], t);
+        float hd = Mathf.Lerp(_thxHd[s0], _thxHd[s0 + 1], t);
 
-        Vector3 ribCenter = _spine2Pos - _rigUp * 0.015f;
-        Vector3 rel = wp - ribCenter;
-        float relX = Vector3.Dot(rel, _rigRight);
-        float relY = Vector3.Dot(rel, _rigUp);
-        float absX = Mathf.Abs(relX);
+        float ex = wp.x / hw;
+        float ez = (wp.z - zc) / hd;
+        float r = Mathf.Sqrt(ex * ex + ez * ez);
+        if (r < 0.45f) return Vector3.zero;          // interior geometry (mouth bag etc. never lives here, but be safe)
+        float ax = ex / r, az = ez / r;               // angular position round the cage: az = +1 front, -1 back
 
-        float topY = _hasNeck ? Mathf.Clamp(Vector3.Dot(_neckPos - ribCenter, _rigUp) - 0.025f, 0.09f, 0.16f) : 0.13f;
-        float botY = _hasHips ? Mathf.Clamp(Vector3.Dot(_hipsPos - ribCenter, _rigUp) + 0.12f, -0.24f, -0.15f) : -0.19f;
-        if (relY <= botY || relY >= topY) return Vector3.zero;
-        float vertMask = SmoothStep(botY, botY + 0.085f, relY) * SmoothStep(topY, topY - 0.065f, relY);
+        // Costal arch: the cage ends highest at the sternum (xiphoid) and drops toward the sides and back
+        float front = Mathf.Max(0f, az);
+        float bottomU = 0.40f + 0.16f * front * front;
+        float bottomMask = SmoothStep(bottomU - 0.02f, bottomU + 0.10f, u);
+        if (bottomMask <= 0.0001f) return Vector3.zero;
+        float topMask = SmoothStep(1.02f, 0.86f, u); // fade out under the collarbones (no trap / neck inflation)
 
-        float halfSpan = (_hasArmL && _hasArmR) ? 0.5f * Mathf.Abs(Vector3.Dot(_armPosR - _armPosL, _rigRight)) : 0.175f;
-        float maxLat = Mathf.Max(0.16f, halfSpan * 1.12f);
-        if (absX >= maxLat) return Vector3.zero;
-        float latMask = SmoothStep(maxLat, maxLat * 0.72f, absX);
+        // Near the armpits the cage is narrow: keep upper expansion mostly frontal so it never pushes into the deltoids
+        float sideTop = 1f - 0.65f * Mathf.Abs(ax) * SmoothStep(0.74f, 0.94f, u);
+        float backScale = az < 0f ? Mathf.Lerp(1f, 0.60f, -az) : 1f;
 
-        float w = torsoMask * frontMask * normalMask * vertMask * latMask;
+        float w = torsoMask * bottomMask * topMask * sideTop * backScale;
         if (w <= 0.0001f) return Vector3.zero;
 
-        float sideSign = relX >= 0f ? 1f : -1f;
-        float latBlend = SmoothStep(0.025f, 0.135f, absX);
-        Vector3 dir = _rigForward * 0.64f + _rigRight * (sideSign * 0.34f * latBlend) + wn * 0.32f;
-        float backProj = Vector3.Dot(dir, _rigForward);
-        if (backProj < 0f) dir -= _rigForward * backProj;
-        dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : _rigForward;
+        // Outward = ellipse normal of the cross-section, blended with the surface normal's horizontal part
+        Vector3 en = new Vector3(ex / hw, 0f, ez / hd);
+        en = en.sqrMagnitude > 1e-8f ? en.normalized : _rigForward;
+        Vector3 hn = new Vector3(wn.x, 0f, wn.z);
+        Vector3 dir = hn.sqrMagnitude > 1e-6f ? (en * 0.55f + hn.normalized * 0.45f) : en;
+        if (Vector3.Dot(dir, en) < 0.25f) dir = en;
+        dir.Normalize();
 
-        return dir * (w * g * 0.044f);
+        return dir * (w * g * 0.048f);
+    }
+
+    // ---- Waist -> pelvis taper ----
+    // The Waist slider scales the Spine / Spine1 bones but not Hips, so the skin's hand-over from spine to pelvis
+    // weights (right at the belt line) becomes a hard notch: everything above grows, everything below stays put.
+    // This adds a bind-space correction so the effective waist influence ramps smoothly over ~16 cm instead.
+    private float _waistY0;
+    private bool _waistBandValid;
+
+    private void BuildWaistBand()
+    {
+        _waistBandValid = false;
+        var mm = _refMesh;
+        if (mm == null || mm.WaistWeightLo == null || !_hasSpine) return;
+        float yLo = (_hasUpLegs ? (_upLegPosL.y + _upLegPosR.y) * 0.5f : _hipsPos.y) - 0.06f;
+        float yHi = _hasSpine1 ? _spine1Pos.y : _spinePos.y + 0.15f;
+        if (yHi - yLo < 0.10f) return;
+        const float bin = 0.01f;
+        int nb = Mathf.Clamp(Mathf.CeilToInt((yHi - yLo) / bin), 2, 200);
+        var sum = new float[nb];
+        var cnt = new int[nb];
+        for (int i = 0; i < mm.VertCount; i++)
+        {
+            if (mm.ArmBoneWeight[i] > 0.2f || mm.LegWeightL[i] + mm.LegWeightR[i] > 0.2f) continue;
+            float y = mm.CanonPositions[i].y;
+            int b = Mathf.FloorToInt((y - yLo) / bin);
+            if (b < 0 || b >= nb) continue;
+            sum[b] += mm.WaistWeightLo[i] + mm.WaistWeightMid[i];
+            cnt[b]++;
+        }
+        // Lowest height where the torso ring is (on average) at least half waist-weighted = the hand-over line
+        for (int b = 0; b < nb; b++)
+        {
+            if (cnt[b] < 4) continue;
+            if (sum[b] / cnt[b] >= 0.5f)
+            {
+                _waistY0 = yLo + (b + 0.5f) * bin;
+                _waistBandValid = true;
+                break;
+            }
+        }
+        if (_waistBandValid)
+        {
+            float yc = _waistY0 + 0.03f;
+            float zf = ProbeSurfaceZ(0f, yc, 0, _spinePos.z + 0.10f);
+            float zb = ProbeSurfaceZ(0f, yc, 1, _spinePos.z - 0.08f);
+            _flankZ = (zf + zb) * 0.5f;
+        }
+        _fillActive = false;
+        Plugin.Log.LogInfo($"[BodyMorph] Waist band: valid={_waistBandValid}, handover={(_waistBandValid ? (_waistY0 - yLo - 0.06f).ToString("F3") : "n/a")} m above hip joints.");
+    }
+
+    private static Vector3 ScaleAbout(Vector3 rel, Vector3 whd)
+        => new Vector3((whd.x - 1f) * rel.x, (whd.y - 1f) * rel.y, (whd.z - 1f) * rel.z);
+
+    /// <summary>Taper correction only (no flank fill). <paramref name="actual"/> = what the waist bones do to this vertex.</summary>
+    private Vector3 WaistTaperCore(MorphableMesh mm, int i, Vector3 wp, Vector3 lo, Vector3 mid, out Vector3 actual, out float mask)
+    {
+        float y = wp.y;
+        Vector3 relLo = wp - new Vector3(0f, _spinePos.y, _spinePos.z);
+        Vector3 relMid = _hasSpine1 ? wp - new Vector3(0f, _spine1Pos.y, _spine1Pos.z) : relLo;
+        actual = ScaleAbout(relLo, lo) * mm.WaistWeightLo[i] + ScaleAbout(relMid, mid) * mm.WaistWeightMid[i];
+        mask = 0f;
+        if (y > _waistY0 + 0.30f) return Vector3.zero;   // above the blend zone the bones already do the right thing
+        float legMask = 1f - Mathf.Clamp01((mm.LegWeightL[i] + mm.LegWeightR[i]) * 1.5f);
+        float armMask = 1f - Mathf.Clamp01(mm.ArmBoneWeight[i] * 1.5f);
+        mask = legMask * armMask;
+        if (mask <= 0.0001f) return Vector3.zero;
+
+        // WIDER waist: a soft belly / waist band that peaks at navel height (~9-11 cm above the hand-over) and eases
+        // out both ways - down to nothing at the belt line (the pelvis never grows) and up to nothing by the lower
+        // chest (the rib cage belongs to Chest / Upper Torso), instead of the bones' diamond peaking on the ribs.
+        float grow = SmoothStep(_waistY0 - 0.01f, _waistY0 + 0.09f, y) * SmoothStep(_waistY0 + 0.24f, _waistY0 + 0.11f, y);
+        Vector3 growDelta = actual * (grow - 1f);
+
+        // THINNER waist: carry the narrowing a little way down into the top of the pelvis (no ledge over the hips).
+        float band = y > _waistY0 + 0.12f ? 0f : SmoothStep(_waistY0 + 0.12f, _waistY0 + 0.06f, y);
+        float f = SmoothStep(_waistY0 - 0.11f, _waistY0 + 0.05f, y);
+        Vector3 shrinkDelta = (ScaleAbout(relLo, lo) * f - actual) * band;
+
+        Vector3 d = new Vector3(
+            lo.x >= 1f ? growDelta.x : shrinkDelta.x,
+            0f,                                          // never shift heights, only girth
+            lo.z >= 1f ? growDelta.z : shrinkDelta.z);
+        return d * mask;
+    }
+
+    private Vector3 EvalWaistTaper(MorphableMesh mm, int i, Vector3 wp, Vector3 wn, Vector3 lo, Vector3 mid, out Vector3 core)
+    {
+        Vector3 d = WaistTaperCore(mm, i, wp, lo, mid, out _, out float mask);
+        core = d;
+        if (!_fillActive || mask <= 0.0001f) return d;
+
+        // Flank fill from the measured side silhouette (see BuildWaistFill)
+        float fb = (wp.y - (_waistY0 + FillLo)) / FillBin;
+        if (fb < 0f || fb > FillN - 1) return d;
+        float side = wp.x >= 0f ? 1f : -1f;
+        float nOut = wn.x * side;
+        if (nOut <= 0.1f) return d;
+        int b0 = Mathf.Min(Mathf.FloorToInt(fb), FillN - 2);
+        float amt = Mathf.Lerp(_fillAmt[b0], _fillAmt[b0 + 1], fb - b0);
+        if (amt <= 1e-5f) return d;
+        float w = SmoothStep(0.10f, 0.60f, nOut) * SmoothStep(0.14f, 0.05f, Mathf.Abs(wp.z - _flankZ));
+        w *= SmoothStep(_waistY0 + FillLo, _waistY0 + 0.03f, wp.y);   // zero at the belt line, so the hips never grow
+        d.x += side * amt * w * _fillStrength * mask;
+        return d;
+    }
+
+    // ---- Flank fill: measured, not guessed ----
+    // A lean body curves inward at the sides just above the hip bone. Scaling the waist keeps that curve, so a wider
+    // waist never becomes oval. We predict the side silhouette the sliders will produce, take its upper concave
+    // envelope (a rubber band stretched over the hip and the belly) and push the side skin out to that envelope.
+    private const float FillLo = -0.02f, FillBin = 0.01f;
+    private const int FillN = 19;                      // belt line (y0-2 cm) .. y0+16 cm - the pelvis below is never touched
+    private readonly float[] _fillAmt = new float[FillN];
+    private float _fillStrength;
+    private bool _fillActive;
+    private float _flankZ;                             // torso mid-depth at the waist (side silhouette line)
+
+    private void BuildWaistFill(Vector3 lo, Vector3 mid)
+    {
+        _fillActive = false;
+        var mm = _refMesh;
+        float gw = Mathf.Max(lo.x, mid.x) - 1f;
+        if (gw <= 0.002f || !_waistBandValid || mm == null || mm.WaistWeightLo == null) return;
+
+        var S = new float[FillN];
+        for (int b = 0; b < FillN; b++) S[b] = -1f;
+        float yBase = _waistY0 + FillLo;
+        for (int i = 0; i < mm.VertCount; i++)
+        {
+            if (mm.ArmBoneWeight[i] > 0.2f) continue;
+            Vector3 wp = mm.CanonPositions[i];
+            int b = Mathf.RoundToInt((wp.y - yBase) / FillBin);
+            if (b < 0 || b >= FillN) continue;
+            Vector3 n = mm.CanonNormals[i];
+            if (Mathf.Abs(n.x) < 0.5f || Mathf.Abs(wp.z - _flankZ) > 0.07f) continue;
+            Vector3 core = WaistTaperCore(mm, i, wp, lo, mid, out Vector3 actual, out _);
+            float px = Mathf.Abs(wp.x + actual.x + core.x);
+            if (px > S[b]) S[b] = px;
+        }
+
+        int valid = 0;
+        for (int b = 0; b < FillN; b++) if (S[b] > 0f) valid++;
+        if (valid < FillN * 0.6f) return;
+        // Fill gaps by linear interpolation (edges extend)
+        for (int b = 0; b < FillN; b++)
+        {
+            if (S[b] > 0f) continue;
+            int a = b - 1; while (a >= 0 && S[a] <= 0f) a--;
+            int c = b + 1; while (c < FillN && S[c] <= 0f) c++;
+            if (a < 0 && c >= FillN) return;
+            S[b] = a < 0 ? S[c] : (c >= FillN ? S[a] : Mathf.Lerp(S[a], S[c], (b - a) / (float)(c - a)));
+        }
+
+        // Upper concave envelope over the slice profile
+        for (int b = 0; b < FillN; b++)
+        {
+            float env = S[b];
+            for (int a = 0; a < b; a++)
+            for (int c = b + 1; c < FillN; c++)
+            {
+                float v = Mathf.Lerp(S[a], S[c], (b - a) / (float)(c - a));
+                if (v > env) env = v;
+            }
+            _fillAmt[b] = Mathf.Min(env - S[b], 0.06f);
+        }
+        _fillStrength = SmoothStep(0f, 0.45f, gw) * 0.9f;
+        _fillActive = true;
+    }
+
+    // ---- Arm girth profile (upper arm + forearm, elbow-aware) ----
+    // Upper Arms / Forearms scale each bone's girth uniformly, so the shoulder cap inflated and the skin snapped back to
+    // normal at the elbow and wrist (hard creases). This bind-space correction reshapes the girth along the whole arm:
+    //   upper arm: ~30% on the shoulder cap, full over the biceps / triceps, long eased taper toward the elbow;
+    //   forearm:   eases in from the elbow, full over the upper third, long eased taper into the wrist;
+    //   elbow:     small when only one segment grew, but ~75% of the smaller growth when BOTH did (a big arm is thick
+    //              across the elbow - the forearm muscles start above it).
+    // Both segments are solved together as one exact pre-skinning inverse: final = (r + d) * (1 + wU kU + wF kF).
+    private Vector3 EvalArmProfile(MorphableMesh mm, int i, Vector3 wp, float gUL, float gUR, float gFL, float gFR)
+    {
+        bool left = wp.x < 0f;
+        if (left ? !(_hasArmL && _hasElbowL) : !(_hasArmR && _hasElbowR)) return Vector3.zero;
+        return EvalLimbChain(wp,
+            left ? _armPosL : _armPosR, left ? _elbowPosL : _elbowPosR,
+            left ? _hasHandL : _hasHandR, left ? _handPosL : _handPosR,
+            (left ? gUL : gUR) - 1f, (left ? gFL : gFR) - 1f,
+            left ? mm.UpperArmWeightL[i] : mm.UpperArmWeightR[i],
+            left ? mm.ForearmWeightL[i] : mm.ForearmWeightR[i],
+            left ? mm.ArmWeightL[i] : mm.ArmWeightR[i],
+            ArmChain);
+    }
+
+    // ---- Leg girth profile (thigh + calf, knee- and ankle-aware) ----
+    // Same treatment as the arms. Thigh: soft where it meets the pelvis / glutes, full over the quads and hamstrings
+    // (which stay bulky down to just above the knee), eased into the knee. Calf: eases in below the knee, full over
+    // the gastrocnemius belly in the upper third, then a long taper down the Achilles into the ankle (no ring at the
+    // foot). Knee thickens only when BOTH segments grew.
+    private Vector3 EvalLegProfile(MorphableMesh mm, int i, Vector3 wp, float gTL, float gTR, float gCL, float gCR)
+    {
+        bool left = wp.x < 0f;
+        if (!_hasUpLegs || !_hasKnees) return Vector3.zero;
+        return EvalLimbChain(wp,
+            left ? _upLegPosL : _upLegPosR, left ? _kneePosL : _kneePosR,
+            _hasFeet, left ? _footPosL : _footPosR,
+            (left ? gTL : gTR) - 1f, (left ? gCL : gCR) - 1f,
+            left ? mm.ThighWeightL[i] : mm.ThighWeightR[i],
+            left ? mm.CalfWeightL[i] : mm.CalfWeightR[i],
+            left ? mm.LegWeightL[i] : mm.LegWeightR[i],
+            LegChain);
+    }
+
+    private struct LimbChainProfile
+    {
+        public float RootFloor, RootRiseA, RootRiseB;  // share at the root joint and where the upper segment reaches full
+        public float UpperFallStart, UpperFloor;      // where the upper segment starts tapering, share left at the mid joint
+        public float LowerFloor, LowerRiseB;          // share of the lower segment at the mid joint, where it reaches full
+        public float LowerFallStart, EndFloor;        // where the lower segment tapers, share left at the end joint
+        public float JointShare;                      // mid joint = JointShare x the smaller growth when both segments grow
+    }
+
+    private static readonly LimbChainProfile ArmChain = new LimbChainProfile
+    {
+        RootFloor = 0.30f, RootRiseA = -0.05f, RootRiseB = 0.33f,
+        UpperFallStart = 0.42f, UpperFloor = 0.04f,
+        LowerFloor = 0.25f, LowerRiseB = 0.30f,
+        LowerFallStart = 0.40f, EndFloor = 0.06f,
+        JointShare = 0.75f
+    };
+
+    private static readonly LimbChainProfile LegChain = new LimbChainProfile
+    {
+        RootFloor = 0.40f, RootRiseA = -0.05f, RootRiseB = 0.30f,
+        UpperFallStart = 0.55f, UpperFloor = 0.06f,
+        LowerFloor = 0.30f, LowerRiseB = 0.28f,
+        LowerFallStart = 0.64f, EndFloor = 0.22f,   // shin stays full well past mid-calf; ankle keeps ~22% (no chicken legs)
+        JointShare = 0.70f
+    };
+
+    // Generic two-segment limb girth profile, solved as one exact pre-skinning inverse:
+    // final = (r + d) * (1 + wU kU + wF kF)  ->  d = r * ((1 + K) / (1 + wU kU + wF kF) - 1)
+    private static Vector3 EvalLimbChain(Vector3 wp, Vector3 rootP, Vector3 midP, bool hasEnd, Vector3 endP,
+        float kU, float kF, float wU, float wF, float sideW, in LimbChainProfile pr)
+    {
+        if (Mathf.Abs(kU) <= 0.002f && Mathf.Abs(kF) <= 0.002f) return Vector3.zero;
+        if (sideW <= 0.02f && wU <= 0.02f && wF <= 0.02f) return Vector3.zero;
+
+        Vector3 axU = midP - rootP;
+        float lenU = axU.magnitude;
+        if (lenU < 0.10f) return Vector3.zero;
+        axU /= lenU;
+        Vector3 relU = wp - rootP;
+        float alU = Vector3.Dot(relU, axU);
+        float tU = alU / lenU;                                     // 0 = root joint, 1 = mid joint
+        Vector3 radU = relU - axU * alU;
+
+        float tF = -1f;
+        Vector3 radF = radU;
+        if (hasEnd)
+        {
+            Vector3 axF = endP - midP;
+            float lenF = axF.magnitude;
+            if (lenF >= 0.10f)
+            {
+                axF /= lenF;
+                Vector3 relF = wp - midP;
+                float alF = Vector3.Dot(relF, axF);
+                tF = alF / lenF;                                   // 0 = mid joint, 1 = end joint
+                radF = relF - axF * alF;
+            }
+        }
+        if (tU < -0.40f || tF > 1.30f) return Vector3.zero;
+
+        // Mid-joint floors, raised when both segments grow
+        float floorU = pr.UpperFloor, floorF = pr.LowerFloor;
+        if (kU > 0.002f && kF > 0.002f)
+        {
+            float jointTotal = pr.JointShare * Mathf.Min(kU, kF);
+            float natural = floorU * kU + floorF * kF;
+            if (natural < jointTotal)
+            {
+                float extra = (jointTotal - natural) * 0.5f;
+                floorU = (floorU * kU + extra) / kU;
+                floorF = (floorF * kF + extra) / kF;
+            }
+        }
+
+        float K = 0f;
+        if (Mathf.Abs(kU) > 0.002f)
+        {
+            float p = Mathf.Lerp(pr.RootFloor, 1f, SmoothStep(pr.RootRiseA, pr.RootRiseB, tU));
+            float fall = SmoothStep(1.00f, pr.UpperFallStart, tU);
+            p *= Mathf.Lerp(floorU, 1f, fall * fall * (2f - fall));
+            p *= SmoothStep(1.22f, 0.98f, tU);
+            K += p * kU;
+        }
+        if (Mathf.Abs(kF) > 0.002f && tF > -0.99f)
+        {
+            float p = Mathf.Lerp(floorF, 1f, SmoothStep(0.00f, pr.LowerRiseB, tF));
+            float fall = SmoothStep(1.00f, pr.LowerFallStart, tF);
+            p *= Mathf.Lerp(pr.EndFloor, 1f, fall * fall * (2f - fall));
+            p *= SmoothStep(-0.25f, -0.02f, tF);
+            p *= SmoothStep(1.18f, 0.98f, tF);
+            K += p * kF;
+        }
+        // Only skin that belongs to this limb (never the torso / pelvis beside it)
+        K *= SmoothStep(0.05f, 0.50f, Mathf.Max(sideW, Mathf.Max(wU, wF)));
+
+        Vector3 radial = tF > -0.99f ? Vector3.Lerp(radU, radF, SmoothStep(-0.08f, 0.08f, tF)) : radU;
+        float actualF = 1f + wU * kU + wF * kF;
+        if (actualF < 0.05f) return Vector3.zero;
+        return radial * ((1f + K) / actualF - 1f);
     }
 
     private Vector3 EvalChestBust(Vector3 wp, Vector3 wn, float armW, float g, bool isFemale)
@@ -1398,7 +1823,12 @@ public sealed unsafe class BodyMorphEngine
             if (a >= vc || b >= vc || c >= vc) continue;
             int wa = mm.WeldId[a], wb = mm.WeldId[b], wcI = mm.WeldId[c];
             if (!affected[wa] && !affected[wb] && !affected[wcI]) continue;
-            Vector3 fn = Vector3.Cross(mm.FinalPositions[b] - mm.FinalPositions[a], mm.FinalPositions[c] - mm.FinalPositions[a]);
+            Vector3 pa = mm.FinalPositions[a], pb = mm.FinalPositions[b], pc = mm.FinalPositions[c];
+            if (mm.HasNormalNeutral)
+            {
+                pa -= mm.NormalNeutral[a]; pb -= mm.NormalNeutral[b]; pc -= mm.NormalNeutral[c];
+            }
+            Vector3 fn = Vector3.Cross(pb - pa, pc - pa);
             if (affected[wa]) accum[wa] += fn;
             if (affected[wb] && wb != wa) accum[wb] += fn;
             if (affected[wcI] && wcI != wa && wcI != wb) accum[wcI] += fn;
@@ -1486,6 +1916,8 @@ public sealed unsafe class BodyMorphEngine
         _seamPoints = Array.Empty<Vector3>();
         _probeGrid.Clear();
         _probeCache.Clear();
+        _thxValid = false;
+        _waistBandValid = false;
         _boundRoot = ctx.RootObject;
         _boundRig = ctx.Rig;
         _boundSignature = sig;
@@ -1555,6 +1987,8 @@ public sealed unsafe class BodyMorphEngine
         }
 
         BuildProbeGrid();
+        BuildThoraxTable();
+        BuildWaistBand();
         return true;
     }
 
@@ -2097,6 +2531,7 @@ public sealed unsafe class BodyMorphEngine
                 BaseNormals = new Vector3[vc],
                 BaseTangents = new Vector3[vc],
                 MorphDeltas = new Vector3[vc],
+                NormalNeutral = new Vector3[vc],
                 FinalPositions = new Vector3[vc],
                 FinalNormals = new Vector3[vc],
                 Indices = new ushort[data.Indices.Length],
@@ -2112,6 +2547,16 @@ public sealed unsafe class BodyMorphEngine
                 ArmWeightR = new float[vc],
                 LegWeightL = new float[vc],
                 LegWeightR = new float[vc],
+                WaistWeightLo = new float[vc],
+                WaistWeightMid = new float[vc],
+                UpperArmWeightL = new float[vc],
+                UpperArmWeightR = new float[vc],
+                ForearmWeightL = new float[vc],
+                ForearmWeightR = new float[vc],
+                ThighWeightL = new float[vc],
+                ThighWeightR = new float[vc],
+                CalfWeightL = new float[vc],
+                CalfWeightR = new float[vc],
                 VertDirty = new bool[vc]
             };
 
@@ -2140,6 +2585,16 @@ public sealed unsafe class BodyMorphEngine
             var isArmR = new bool[boneCount];
             var isLegL = new bool[boneCount];
             var isLegR = new bool[boneCount];
+            var isWaistLo = new bool[boneCount];
+            var isWaistMid = new bool[boneCount];
+            var isUArmL = new bool[boneCount];
+            var isUArmR = new bool[boneCount];
+            var isFArmL = new bool[boneCount];
+            var isFArmR = new bool[boneCount];
+            var isThighL = new bool[boneCount];
+            var isThighR = new bool[boneCount];
+            var isCalfL = new bool[boneCount];
+            var isCalfR = new bool[boneCount];
             for (int b = 0; b < boneCount; b++)
             {
                 ushort rigIdx = usedBones[b];
@@ -2151,6 +2606,27 @@ public sealed unsafe class BodyMorphEngine
                 string bl = (bName ?? "").ToLowerInvariant();
                 bool sideL = bl.Contains("left") || bl.EndsWith("_l") || bl.Contains("_l_");
                 bool sideR = bl.Contains("right") || bl.EndsWith("_r") || bl.Contains("_r_");
+                if (BoneTransformEngine.IsUpperArmBoneName(bName, out bool uaLeft))
+                {
+                    if (uaLeft) isUArmL[b] = true; else isUArmR[b] = true;
+                }
+                if (BoneTransformEngine.IsForearmBoneName(bName, out bool faLeft))
+                {
+                    if (faLeft) isFArmL[b] = true; else isFArmR[b] = true;
+                }
+                if (BoneTransformEngine.IsThighBoneName(bName, out bool thLeft))
+                {
+                    if (thLeft) isThighL[b] = true; else isThighR[b] = true;
+                }
+                if (BoneTransformEngine.IsCalfBoneName(bName, out bool cfLeft))
+                {
+                    if (cfLeft) isCalfL[b] = true; else isCalfR[b] = true;
+                }
+                if (BoneTransformEngine.IsWaistBoneName(bName))
+                {
+                    if (bl == "spine1" || bl == "spine_02" || bl.Contains("waist")) isWaistMid[b] = true;
+                    else isWaistLo[b] = true;
+                }
 
                 if (bl.Contains("upperarm") || bl.Contains("forearm") || bl.Contains("lowerarm") ||
                     bl.Contains("leftarm") || bl.Contains("rightarm") || bl.EndsWith("arm_l") || bl.EndsWith("arm_r") ||
@@ -2171,11 +2647,21 @@ public sealed unsafe class BodyMorphEngine
             for (int i = 0; i < vc; i++)
             {
                 PackedBonesWeights bw = mm.BoneWeights[i];
-                float aL = 0f, aR = 0f, lL = 0f, lR = 0f;
+                float aL = 0f, aR = 0f, lL = 0f, lR = 0f, wLo = 0f, wMid = 0f, uaL = 0f, uaR = 0f, faL = 0f, faR = 0f, thL = 0f, thR = 0f, cfL = 0f, cfR = 0f;
                 void Accum(int idx, float wt)
                 {
                     if (idx < 0 || idx >= boneCount || wt <= 0f) return;
                     mm.SlotWeight[idx] += wt;
+                    if (isWaistLo[idx]) wLo += wt;
+                    if (isWaistMid[idx]) wMid += wt;
+                    if (isUArmL[idx]) uaL += wt;
+                    if (isUArmR[idx]) uaR += wt;
+                    if (isFArmL[idx]) faL += wt;
+                    if (isFArmR[idx]) faR += wt;
+                    if (isThighL[idx]) thL += wt;
+                    if (isThighR[idx]) thR += wt;
+                    if (isCalfL[idx]) cfL += wt;
+                    if (isCalfR[idx]) cfR += wt;
                     if (isArmL[idx]) aL += wt;
                     if (isArmR[idx]) aR += wt;
                     if (isLegL[idx]) lL += wt;
@@ -2190,6 +2676,16 @@ public sealed unsafe class BodyMorphEngine
                 mm.ArmBoneWeight[i] = aL + aR;
                 mm.LegWeightL[i] = lL;
                 mm.LegWeightR[i] = lR;
+                mm.WaistWeightLo[i] = wLo;
+                mm.WaistWeightMid[i] = wMid;
+                mm.UpperArmWeightL[i] = uaL;
+                mm.UpperArmWeightR[i] = uaR;
+                mm.ForearmWeightL[i] = faL;
+                mm.ForearmWeightR[i] = faR;
+                mm.ThighWeightL[i] = thL;
+                mm.ThighWeightR[i] = thR;
+                mm.CalfWeightL[i] = cfL;
+                mm.CalfWeightR[i] = cfR;
             }
 
             return mm;

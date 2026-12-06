@@ -193,6 +193,7 @@ public sealed class NativeRaceMenuHost
             Plugin.Morphs.MarkVanillaSnapshotDirty();
             Plugin.Morphs.ScanTarget(Plugin.Target, force: true);
             Plugin.Bones.RefreshRig(Plugin.Target, force: true);
+            Plugin.Bones.MigrateLegacyFingerScales(Plugin.ActiveState);
             Plugin.Assets.EnsureVanillaHarvested();
 
             var rootRt = NativeUIStyle.CreateRect("RaceMenuAvalon_Overlay", view.transform);

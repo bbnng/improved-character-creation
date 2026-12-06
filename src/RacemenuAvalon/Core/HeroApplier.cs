@@ -316,6 +316,7 @@ public sealed class HeroApplier
             Plugin.Sculpt.ApplyStateToTarget(ctx, state);
 
             Plugin.Bones.RefreshRig(ctx, force: true);
+            Plugin.Bones.MigrateLegacyFingerScales(state);
             Plugin.Bones.ApplyTransformsToSkeleton();
             Plugin.BodyMorphs.ApplyAll(ctx, state);
             Plugin.FaceMorphs.ApplyAll(ctx, state);
