@@ -5,6 +5,8 @@ using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
+using RacemenuAvalon.Core;
+
 namespace RacemenuAvalon.UI.Native;
 
 /// <summary>
@@ -64,7 +66,7 @@ public sealed class MiddleMouseAutoScroll
         SetCursorState(o <= 0f ? 0 : (off > 0f ? 1 : 2));
         if (o <= 0f) return;
 
-        RectTransform vp = _target.viewport != null ? _target.viewport : (RectTransform)_target.transform;
+        RectTransform vp = _target.viewport != null ? _target.viewport : RuntimeCompat.As<RectTransform>(_target.transform);
         float scrollable = _target.content.rect.height - vp.rect.height;
         if (scrollable <= 1f) return;
 
@@ -121,7 +123,7 @@ public sealed class MiddleMouseAutoScroll
             {
                 if (sr.vertical && sr.isActiveAndEnabled && sr.content != null)
                 {
-                    RectTransform vp = sr.viewport != null ? sr.viewport : (RectTransform)sr.transform;
+                    RectTransform vp = sr.viewport != null ? sr.viewport : RuntimeCompat.As<RectTransform>(sr.transform);
                     if (sr.content.rect.height - vp.rect.height > 1f)
                     {
                         result = sr;
@@ -154,13 +156,26 @@ public sealed class MiddleMouseAutoScroll
     /// <summary>Hands the pointer back: the game's cursor service re-applies its own cursor on its next end-of-frame pass.</summary>
     private static void RestoreGameCursor()
     {
+#if IL2CPP
+        try
+        {
+            var gc = Object.FindFirstObjectByType<Awaken.TG.Main.UI.Cursors.Cursor>();
+            if (gc != null)
+            {
+                gc._lastCursor = string.Empty; // interop exposes the private field as a property
+                return;
+            }
+        }
+        catch { }
+        Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto);
+#else
         if (!s_gameCursorLookedUp)
         {
             s_gameCursorLookedUp = true;
             var t = AccessTools.TypeByName("Awaken.TG.Main.UI.Cursors.Cursor");
             if (t != null)
             {
-                s_lastCursorField = AccessTools.Field(t, "_lastCursor");
+                s_lastCursorField = RuntimeCompat.Field(t, "_lastCursor");
                 s_gameCursor = Object.FindFirstObjectByType(t) as Component;
             }
         }
@@ -177,6 +192,7 @@ public sealed class MiddleMouseAutoScroll
             catch { }
         }
         Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto); // fallback: system arrow
+#endif
     }
 
     private static void EnsureCursorTextures()

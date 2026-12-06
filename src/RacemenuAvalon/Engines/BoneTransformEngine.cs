@@ -33,7 +33,7 @@ public sealed class ProportionGroup
 }
 
 /// <summary>
-/// Skeleton / Bone Transform Engine (Non-Propagating Kandra Affine Matrices, Floor-Anchored Height & Anatomical BodyFat).
+/// Skeleton / Bone Transform Engine (v1.8.0 — Non-Propagating Kandra Affine Matrices, Floor-Anchored Height & Anatomical BodyFat).
 /// Computes exact final affine float3x4 bone matrices directly for Kandra's RigManager._inputBonesArray WITHOUT mutating
 /// Unity Transform.localScale (so scaling Hips/Waist/Chest NEVER stretches or squashes child bones!).
 /// </summary>
@@ -395,7 +395,7 @@ public sealed class BoneTransformEngine
 
     public void SetGroupScale(RaceMenuState state, ProportionGroup group, float value)
     {
-        // Only the axes this proportion group OWNS are written; any other per-axis edit made in Individual
+        // v1.16.0: only the axes this proportion group OWNS are written; any other per-axis edit made in Individual
         // Bones on the same bone (e.g. an Upper Arm LENGTH stretch, a Neck HEIGHT, Head relative Y/Z) is preserved.
         var bones = FindMatchingBones(group);
         foreach (string b in bones)
@@ -658,11 +658,7 @@ public sealed class BoneTransformEngine
 
     public static float3x4 MatrixToAffine3x4(Matrix4x4 m)
     {
-        return new float3x4(
-            new float3(m.m00, m.m10, m.m20),
-            new float3(m.m01, m.m11, m.m21),
-            new float3(m.m02, m.m12, m.m22),
-            new float3(m.m03, m.m13, m.m23));
+        return Affine.FromMatrix(in m);
     }
 
     /// <summary>
@@ -697,7 +693,7 @@ public sealed class BoneTransformEngine
         Vector3 floorPivot = rigTf != null ? rigTf.position : Vector3.zero;
         Vector3 rigRight = rigTf != null ? rigTf.right.normalized : Vector3.right;
         Vector3 rigUp = rigTf != null ? rigTf.up.normalized : Vector3.up;
-        Vector3 rigForward = (rigTf != null ? rigTf.forward.normalized : Vector3.forward) * _forwardSign;
+        Vector3 rigForward = (rigTf != null ? (Vector3)rigTf.forward.normalized : Vector3.forward) * _forwardSign;
 
         // Precompute shoulder-span outward offset (so Shoulder Width genuinely widens/narrows arms cleanly!)
         bool hasBoneEntries = state != null && state.BoneTransforms != null && state.BoneTransforms.Count > 0;
@@ -725,7 +721,7 @@ public sealed class BoneTransformEngine
             var t = bones[i];
             if (t == null)
             {
-                _scratchMatrices[i] = new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+                _scratchMatrices[i] = Affine.Identity;
                 _scratchWorldPos[i] = Vector3.zero;
                 continue;
             }
@@ -829,28 +825,31 @@ public sealed class BoneTransformEngine
                 {
                     Vector3 curPos = new Vector3(m.c3.x, m.c3.y, m.c3.z);
                     Vector3 scaledPos = hierPivot + (curPos - hierPivot) * hierScale;
-                    m.c3 = new float3(scaledPos.x, scaledPos.y, scaledPos.z);
+                    m.c3 = Affine.F3(scaledPos);
                     localScale *= hierScale;
                 }
 
                 // Apply local scale to bone basis columns (non-propagating!)
-                m.c0 *= localScale.x;
-                m.c1 *= localScale.y;
-                m.c2 *= localScale.z;
+                Affine.Scale(ref m.c0, localScale.x);
+                Affine.Scale(ref m.c1, localScale.y);
+                Affine.Scale(ref m.c2, localScale.z);
 
                 // Apply world offsets (belly forward shift + shoulder span shift + individual bone offset)
                 Vector3 totalOff = worldPosOffset + armShift;
                 if (totalOff.sqrMagnitude > 1e-10f)
-                    m.c3 += new float3(totalOff.x, totalOff.y, totalOff.z);
+                {
+                    m.c3.x += totalOff.x; m.c3.y += totalOff.y; m.c3.z += totalOff.z;
+                }
 
                 // 2e. Floor-anchored Overall Height (scales EVERYTHING cleanly from the character's feet!)
                 if (!Mathf.Approximately(height, 1.0f))
                 {
-                    m.c0 *= height;
-                    m.c1 *= height;
-                    m.c2 *= height;
-                    float3 p3 = new float3(floorPivot.x, floorPivot.y, floorPivot.z);
-                    m.c3 = p3 + (m.c3 - p3) * height;
+                    Affine.Scale(ref m.c0, height);
+                    Affine.Scale(ref m.c1, height);
+                    Affine.Scale(ref m.c2, height);
+                    m.c3.x = floorPivot.x + (m.c3.x - floorPivot.x) * height;
+                    m.c3.y = floorPivot.y + (m.c3.y - floorPivot.y) * height;
+                    m.c3.z = floorPivot.z + (m.c3.z - floorPivot.z) * height;
                 }
 
                 _scratchMatrices[i] = m;
@@ -908,12 +907,23 @@ public sealed class BoneTransformEngine
     }
 
     /// <summary>True when <paramref name="rig"/> is the rig whose bone matrices RaceMenu injects into Kandra.</summary>
-    public bool IsDrivingRig(KandraRig rig) => rig != null && ReferenceEquals(rig, _cachedRig);
+    /// <summary>World direction the bound character's body faces (rig root forward, flipped when the rig is authored backwards).</summary>
+    public bool TryGetFacing(out Vector3 forward)
+    {
+        forward = Vector3.forward;
+        if (_cachedRig == null) return false;
+        Transform t = _cachedRig.transform;
+        if (t == null) return false;
+        forward = (Vector3)t.forward * _forwardSign;
+        return true;
+    }
+
+    public bool IsDrivingRig(KandraRig rig) => rig != null && RuntimeCompat.Same(rig, _cachedRig);
 
     public float3x4 ComputeFinalBoneMatrix(KandraRig rig, int boneIndex)
     {
         if (rig == null || rig.bones == null || boneIndex < 0 || boneIndex >= rig.bones.Length)
-            return new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+            return Affine.Identity;
 
         PrepareFrameMatrices(rig);
         return _scratchMatrices[boneIndex];
@@ -928,6 +938,16 @@ public sealed class BoneTransformEngine
         if (rigManager == null || _cachedRig == null || !HasActiveOverrides) return;
         if (!rigManager.TryGetMemoryRegionFor(_cachedRig, out var region)) return;
 
+#if IL2CPP
+        // Interop exposes RigManager's private fields as properties
+        uint inFlight = rigManager._bonesInFlight;
+        if (inFlight == 0u) return;
+
+        var handle = rigManager._readTransform;
+        handle.Complete();
+
+        var arr = rigManager._inputBonesArray;
+#else
         if (!_rigRefsResolved)
         {
             _rigRefsResolved = true;
@@ -948,6 +968,7 @@ public sealed class BoneTransformEngine
         handle.Complete();
 
         var arr = _refInputBonesArray(rigManager);
+#endif
         if (!arr.IsCreated) return;
 
         Transform[] bones = _cachedRig.bones;
@@ -966,7 +987,9 @@ public sealed class BoneTransformEngine
             int idx = start + i;
             if (idx < 0 || idx >= limit) break;
             if (bones[i] == null) continue;
-            arr[idx] = new Bone(_scratchMatrices[i]);
+            Bone bone = default;
+            bone.boneTransform = _scratchMatrices[i];
+            arr[idx] = bone;
         }
     }
 

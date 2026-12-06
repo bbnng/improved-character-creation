@@ -42,13 +42,19 @@ public enum SculptTargetMode
 }
 
 /// <summary>
-/// Interactive 3D Vertex Sculpting Engine for Kandra meshes (Exact Kandra CPU Skinning + ZBrush Workflow).
+/// Interactive 3D Vertex Sculpting Engine for Kandra meshes (v1.5.0 — Exact Kandra CPU Skinning + ZBrush Workflow).
 /// Computes exact skinned + blendshape-deformed world-space vertices matching Kandra's GPU CSSkinning compute shader
 /// (using KandraRendererPoseBaking's bone * bindpose math + half-float blendshape deltas), so raycast, brush strokes,
 /// symmetry, wireframe, and mask align pixel-for-pixel with the rendered character head.
 /// </summary>
 public sealed unsafe class SculptEngine
 {
+    // Game affine 3x4 multiply (the IL2CPP interop takes its `in` parameters as `ref`)
+    private static float3x4 MulAffine(float3x4 a, float3x4 b)
+    {
+return Affine.Mul(in a, in b);
+    }
+
     public bool SculptModeActive { get; set; }
     private SculptTargetMode _targetMode = SculptTargetMode.Both;
     public SculptTargetMode TargetMode
@@ -129,6 +135,7 @@ public sealed unsafe class SculptEngine
     // Active mesh working data (mesh bind-pose local space)
     private KandraRenderer _activeRenderer;
     private KandraMesh _activeMesh;
+    private string _activeMeshName; // cached: KandraMesh.Name is a native string call on IL2CPP
     private int _vertexCount;
     private float _meshCenterX;
     private Vector3 _meshCenter;
@@ -160,9 +167,10 @@ public sealed unsafe class SculptEngine
     private Bounds _skinnedBounds;
     private Matrix4x4 _hitInvSkinMatrix = Matrix4x4.identity;
 
-    // Companion Body/Neck mesh for seamless zero-tear sculpting across the neck seam
+    // Companion Body/Neck mesh for seamless zero-tear sculpting across the neck seam (v1.9.0)
     private KandraRenderer _bodyRenderer;
     private KandraMesh _bodyMesh;
+    private string _bodyMeshName;
     private int _bodyVertCount;
     private Vector3[] _bodyBasePositions;
     private Vector3[] _bodyBaseNormals;
@@ -268,7 +276,7 @@ public sealed unsafe class SculptEngine
     /// <summary>Clears cached sculpting buffers when starting a brand-new Character Creator session.</summary>
     public void ResetSessionState()
     {
-        // Restore vanilla GPU vertices for any head/body this sculptor modified, so a previous character's
+        // v1.16.0: restore vanilla GPU vertices for any head/body this sculptor modified, so a previous character's
         // sculpt can never stay baked into the shared Kandra mesh (and its KandraGpu cache entry is dropped too).
         try
         {
@@ -287,6 +295,7 @@ public sealed unsafe class SculptEngine
         _hasAnyMasked = false;
         _activeRenderer = null;
         _activeMesh = null;
+        _activeMeshName = null;
         _vertexCount = 0;
         _basePositions = null;
         _deltas = null;
@@ -315,6 +324,7 @@ public sealed unsafe class SculptEngine
     {
         _bodyRenderer = null;
         _bodyMesh = null;
+        _bodyMeshName = null;
         _bodyVertCount = 0;
         _bodyBasePositions = null;
         _bodyBaseNormals = null;
@@ -420,11 +430,13 @@ public sealed unsafe class SculptEngine
             var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
             if (!rawBytes.IsValid || !rawIndices.IsValid) return false;
 
-            var data = mesh.ReadSerializedData(rawBytes);
+            var data = KandraMeshBlob.Load(mesh, withBlendshapes: true);
+            if (data == null) return false;
             int vc = mesh.vertexCount;
 
             _activeRenderer = renderer;
             _activeMesh = mesh;
+            _activeMeshName = mesh.Name;
             _vertexCount = vc;
 
             _basePositions = new Vector3[vc];
@@ -449,11 +461,11 @@ public sealed unsafe class SculptEngine
             float minZ = float.MaxValue, maxZ = float.MinValue;
             for (int i = 0; i < vc; i++)
             {
-                CompressedVertex cv = data.vertices[(uint)i];
-                float3 p = cv.position;
-                float3 n = cv.Normal;
-                float3 t = cv.Tangent;
-                float2 uv = data.additionalData[(uint)i].UV;
+                CompressedVertex cv = data.Vertices[i];
+                Vector3 p = cv.Pos();
+                Vector3 n = cv.Nrm();
+                Vector3 t = cv.Tan();
+                Vector2 uv = data.Additional[i].Uv();
 
                 var vPos = new Vector3(p.x, p.y, p.z);
                 if (vPos.x < minX) minX = vPos.x; if (vPos.x > maxX) maxX = vPos.x;
@@ -468,7 +480,7 @@ public sealed unsafe class SculptEngine
                 _morphedLocalPositions[i] = vPos;
                 _currentNormals[i] = _baseNormals[i];
                 _currentTangents[i] = _baseTangents[i];
-                _boneWeights[i] = data.boneWeights[(uint)i];
+                _boneWeights[i] = data.BoneWeights[i];
             }
             _meshCenterX = (minX + maxX) * 0.5f;
             _meshCenter = new Vector3(_meshCenterX, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f);
@@ -488,28 +500,24 @@ public sealed unsafe class SculptEngine
             _bindPoses = new float3x4[bpCount];
             _skinBones = new float3x4[bpCount];
             for (int b = 0; b < bpCount; b++)
-                _bindPoses[b] = data.bindposes[(uint)b];
+                _bindPoses[b] = data.BindPoses[b];
 
             // Decode blendshape position deltas so raycasting matches active Face Shape morphs pixel-for-pixel!
             int bsCount = mesh.blendshapesNames?.Length ?? 0;
             _blendshapePosDeltas = new Vector3[bsCount][];
             if (bsCount > 0)
             {
-                var bsArray = mesh.ReadBlendshapesData(rawBytes, Allocator.Temp);
+                var bsArray = data.Blendshapes;
                 try
                 {
                     for (uint s = 0; s < bsArray.Length && s < bsCount; s++)
                     {
-                        var bsData = bsArray[s].data;
+                        var bsData = bsArray[s];
                         var arr = new Vector3[vc];
                         for (int v = 0; v < vc && v < bsData.Length; v++)
                         {
-                            PackedBlendshapeDatum d = bsData[(uint)v];
-                            uint3 halfBits = new uint3(
-                                d.packedPositionDelta.x & 0xFFFFu,
-                                d.packedPositionDelta.x >> 16,
-                                d.packedPositionDelta.y & 0xFFFFu);
-                            float3 delta = math.f16tof32(halfBits);
+                            PackedBlendshapeDatum d = bsData[v];
+                            Vector3 delta = KandraMeshBlob.DecodeDelta(d);
                             arr[v] = new Vector3(delta.x, delta.y, delta.z);
                         }
                         _blendshapePosDeltas[s] = arr;
@@ -517,13 +525,13 @@ public sealed unsafe class SculptEngine
                 }
                 finally
                 {
-                    bsArray.Dispose();
+                    // managed copy: nothing to dispose
                 }
             }
 
-            _indices = new ushort[rawIndices.Length];
-            for (uint i = 0; i < rawIndices.Length; i++)
-                _indices[i] = rawIndices[i];
+            _indices = new ushort[data.Indices.Length];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                _indices[i] = data.Indices[i];
 
             BuildTopology();
             DetectNeckSeamBoundary();
@@ -553,7 +561,7 @@ public sealed unsafe class SculptEngine
             // (works even when Head & Body have completely different bind-pose origins/rotations!)
             for (int i = 0; i < vc; i++)
             {
-                Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(mesh.Name, i) : Vector3.zero;
+                Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMeshName, i) : Vector3.zero;
                 _sculptedPositions[i] = _basePositions[i] + _deltas[i] + fd;
             }
             UpdateSkinnedHeadOnly();
@@ -616,11 +624,13 @@ public sealed unsafe class SculptEngine
             var rawIndices = mgr.StreamingManager.LoadIndicesData(bMesh);
             if (!rawBytes.IsValid || !rawIndices.IsValid) return;
 
-            var data = bMesh.ReadSerializedData(rawBytes);
+            var data = KandraMeshBlob.Load(bMesh, withBlendshapes: true);
+            if (data == null) return;
             int bvc = bMesh.vertexCount;
 
             _bodyRenderer = bestBody;
             _bodyMesh = bMesh;
+            _bodyMeshName = bMesh.Name;
             _bodyVertCount = bvc;
             _bodyBasePositions = new Vector3[bvc];
             _bodyBaseNormals = new Vector3[bvc];
@@ -638,10 +648,10 @@ public sealed unsafe class SculptEngine
 
             for (int i = 0; i < bvc; i++)
             {
-                CompressedVertex cv = data.vertices[(uint)i];
-                float3 p = cv.position;
-                float3 n = cv.Normal;
-                float3 t = cv.Tangent;
+                CompressedVertex cv = data.Vertices[i];
+                Vector3 p = cv.Pos();
+                Vector3 n = cv.Nrm();
+                Vector3 t = cv.Tan();
                 var vPos = new Vector3(p.x, p.y, p.z);
                 _bodyBasePositions[i] = vPos;
                 _bodyBaseNormals[i] = new Vector3(n.x, n.y, n.z).normalized;
@@ -649,34 +659,30 @@ public sealed unsafe class SculptEngine
                 _bodySculptedPositions[i] = vPos;
                 _bodyMorphedLocalPositions[i] = vPos;
                 _bodyCurrentNormals[i] = _bodyBaseNormals[i];
-                _bodyBoneWeights[i] = data.boneWeights[(uint)i];
+                _bodyBoneWeights[i] = data.BoneWeights[i];
             }
 
             int bpCount = bMesh.bindposesCount;
             _bodyBindPoses = new float3x4[bpCount];
             _bodySkinBones = new float3x4[bpCount];
             for (int b = 0; b < bpCount; b++)
-                _bodyBindPoses[b] = data.bindposes[(uint)b];
+                _bodyBindPoses[b] = data.BindPoses[b];
 
             int bsCount = bMesh.blendshapesNames?.Length ?? 0;
             _bodyBlendshapePosDeltas = new Vector3[bsCount][];
             if (bsCount > 0)
             {
-                var bsArray = bMesh.ReadBlendshapesData(rawBytes, Allocator.Temp);
+                var bsArray = data.Blendshapes;
                 try
                 {
                     for (uint s = 0; s < bsArray.Length && s < bsCount; s++)
                     {
-                        var bsData = bsArray[s].data;
+                        var bsData = bsArray[s];
                         var arr = new Vector3[bvc];
                         for (int v = 0; v < bvc && v < bsData.Length; v++)
                         {
-                            PackedBlendshapeDatum d = bsData[(uint)v];
-                            uint3 halfBits = new uint3(
-                                d.packedPositionDelta.x & 0xFFFFu,
-                                d.packedPositionDelta.x >> 16,
-                                d.packedPositionDelta.y & 0xFFFFu);
-                            float3 delta = math.f16tof32(halfBits);
+                            PackedBlendshapeDatum d = bsData[v];
+                            Vector3 delta = KandraMeshBlob.DecodeDelta(d);
                             arr[v] = new Vector3(delta.x, delta.y, delta.z);
                         }
                         _bodyBlendshapePosDeltas[s] = arr;
@@ -684,13 +690,13 @@ public sealed unsafe class SculptEngine
                 }
                 finally
                 {
-                    bsArray.Dispose();
+                    // managed copy: nothing to dispose
                 }
             }
 
-            _bodyIndices = new ushort[rawIndices.Length];
-            for (uint i = 0; i < rawIndices.Length; i++)
-                _bodyIndices[i] = rawIndices[i];
+            _bodyIndices = new ushort[data.Indices.Length];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                _bodyIndices[i] = data.Indices[i];
 
             // Restore any saved body sculpt deltas BEFORE initial world-space skinning (only mark dirty if actually modified!)
             bool hasSavedBodyDeltas = false;
@@ -705,7 +711,7 @@ public sealed unsafe class SculptEngine
             }
             for (int i = 0; i < bvc; i++)
             {
-                Vector3 morphD = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(bMesh.Name, i) : Vector3.zero;
+                Vector3 morphD = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
                 _bodySculptedPositions[i] = _bodyBasePositions[i] + morphD + _bodyDeltas[i];
             }
             _bodyDirty = hasSavedBodyDeltas;
@@ -718,7 +724,7 @@ public sealed unsafe class SculptEngine
                 return;
             }
 
-            // Full Body Sculpting: include ALL Body vertices, triangles, adjacency, and wireframe edges!
+            // Full Body Sculpting (v1.17.0): include ALL Body vertices, triangles, adjacency, and wireframe edges!
             _bodyRegionVerts = new int[bvc];
             for (int i = 0; i < bvc; i++) _bodyRegionVerts[i] = i;
 
@@ -834,13 +840,13 @@ public sealed unsafe class SculptEngine
             {
                 float3x4 rigMat = Plugin.Bones != null && Plugin.Bones.HasActiveOverrides
                     ? Plugin.Bones.ComputeFinalBoneMatrix(rig, rigIdx)
-                    : new Bone(rig.bones[rigIdx].localToWorldMatrix).boneTransform;
+                    : Affine.FromMatrix(rig.bones[rigIdx].localToWorldMatrix);
                 float3x4 bp = _bodyBindPoses[b];
-                _bodySkinBones[b] = mathExt.mul(in rigMat, in bp);
+                _bodySkinBones[b] = MulAffine(rigMat, bp);
             }
             else
             {
-                _bodySkinBones[b] = new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+                _bodySkinBones[b] = Affine.Identity;
             }
         }
 
@@ -851,21 +857,19 @@ public sealed unsafe class SculptEngine
         {
             float3x4 m = ComputeBodySkin3x4(i, boneCount);
             Vector3 lp = _bodyMorphedLocalPositions[i];
-            float3 wp = math.mul(m, new float4(lp.x, lp.y, lp.z, 1f));
-            _bodyWorldPositions[i] = new Vector3(wp.x, wp.y, wp.z);
+            _bodyWorldPositions[i] = Affine.MulPoint(in m, lp);
         }
         return true;
     }
 
     private void ApplyBodyBlendshapesToLocal(int[] subsetVerts)
     {
-        if (_bodyBlendshapePosDeltas == null || _bodyRenderer == null || !_bodyRenderer.rendererData.blendshapeWeights.IsCreated)
+        if (_bodyBlendshapePosDeltas == null || !KandraMeshBlob.TryGetBlendshapeWeights(_bodyRenderer, out float* wPtr, out int wLen))
             return;
-        var weights = _bodyRenderer.rendererData.blendshapeWeights;
-        int bsCount = Mathf.Min(_bodyBlendshapePosDeltas.Length, (int)weights.Length);
+        int bsCount = Mathf.Min(_bodyBlendshapePosDeltas.Length, wLen);
         for (int s = 0; s < bsCount; s++)
         {
-            float w = weights[(uint)s];
+            float w = wPtr[s];
             if (Mathf.Abs(w) <= 0.001f) continue;
             var shapeDeltas = _bodyBlendshapePosDeltas[s];
             if (shapeDeltas == null) continue;
@@ -1107,14 +1111,13 @@ public sealed unsafe class SculptEngine
 
     private static int ComputeBlendshapeWeightsHash(KandraRenderer renderer, int maxCount)
     {
-        if (renderer == null || !renderer.rendererData.blendshapeWeights.IsCreated) return 0;
-        var weights = renderer.rendererData.blendshapeWeights;
-        int n = Mathf.Min(maxCount, (int)weights.Length);
+        if (!KandraMeshBlob.TryGetBlendshapeWeights(renderer, out float* wPtr, out int wLen)) return 0;
+        int n = Mathf.Min(maxCount, wLen);
         unchecked
         {
             int h = 17;
             for (int i = 0; i < n; i++)
-                h = h * 31 + Mathf.RoundToInt(weights[(uint)i] * 1000f);
+                h = h * 31 + Mathf.RoundToInt(wPtr[i] * 1000f);
             return h;
         }
     }
@@ -1130,11 +1133,7 @@ public sealed unsafe class SculptEngine
         bool changed = false;
         for (int i = 0; i < count; i++)
         {
-            float3 d0 = cur[i].c0 - prev[i].c0;
-            float3 d1 = cur[i].c1 - prev[i].c1;
-            float3 d2 = cur[i].c2 - prev[i].c2;
-            float3 d3 = cur[i].c3 - prev[i].c3;
-            if (math.lengthsq(d0) + math.lengthsq(d1) + math.lengthsq(d2) + math.lengthsq(d3) > 1e-9f)
+            if (Affine.DiffSq(in cur[i], in prev[i]) > 1e-9f)
             {
                 changed = true;
                 break;
@@ -1177,16 +1176,14 @@ public sealed unsafe class SculptEngine
     {
         float3x4 m = ComputeHeadSkin3x4(vertIdx, boneCount);
         Vector3 ln = _currentNormals[vertIdx];
-        float3 wn = math.normalizesafe(math.mul(m, new float4(ln.x, ln.y, ln.z, 0f)));
-        return new Vector3(wn.x, wn.y, wn.z);
+        return Affine.MulVector(in m, ln).normalized;
     }
 
     private Vector3 ComputeBodyWorldNormal(int vertIdx, int boneCount)
     {
         float3x4 m = ComputeBodySkin3x4(vertIdx, boneCount);
         Vector3 ln = _bodyCurrentNormals[vertIdx];
-        float3 wn = math.normalizesafe(math.mul(m, new float4(ln.x, ln.y, ln.z, 0f)));
-        return new Vector3(wn.x, wn.y, wn.z);
+        return Affine.MulVector(in m, ln).normalized;
     }
 
     /// <summary>
@@ -1218,13 +1215,13 @@ public sealed unsafe class SculptEngine
             {
                 float3x4 rigMat = hasBoneOverrides
                     ? Plugin.Bones.ComputeFinalBoneMatrix(rig, rigIdx)
-                    : new Bone(rig.bones[rigIdx].localToWorldMatrix).boneTransform;
+                    : Affine.FromMatrix(rig.bones[rigIdx].localToWorldMatrix);
                 float3x4 bp = _bindPoses[b];
-                _skinBones[b] = mathExt.mul(in rigMat, in bp);
+                _skinBones[b] = MulAffine(rigMat, bp);
             }
             else
             {
-                _skinBones[b] = new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+                _skinBones[b] = Affine.Identity;
             }
         }
 
@@ -1233,13 +1230,12 @@ public sealed unsafe class SculptEngine
         if (localChanged)
         {
             Array.Copy(_sculptedPositions, _morphedLocalPositions, _vertexCount);
-            if (_blendshapePosDeltas != null && _activeRenderer.rendererData.blendshapeWeights.IsCreated)
+            if (_blendshapePosDeltas != null && KandraMeshBlob.TryGetBlendshapeWeights(_activeRenderer, out float* wPtr, out int wLen))
             {
-                var weights = _activeRenderer.rendererData.blendshapeWeights;
-                int bsCount = Mathf.Min(_blendshapePosDeltas.Length, (int)weights.Length);
+                int bsCount = Mathf.Min(_blendshapePosDeltas.Length, wLen);
                 for (int s = 0; s < bsCount; s++)
                 {
-                    float w = weights[(uint)s];
+                    float w = wPtr[s];
                     if (Mathf.Abs(w) <= 0.001f) continue;
                     var shapeDeltas = _blendshapePosDeltas[s];
                     if (shapeDeltas == null) continue;
@@ -1263,27 +1259,19 @@ public sealed unsafe class SculptEngine
         for (int i = 0; i < _vertexCount; i++)
         {
             PackedBonesWeights bw = _boneWeights[i];
-            int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
+            int i0 = bw.I0(); if (i0 >= boneCount) i0 = 0;
             Vector3 lp = _morphedLocalPositions[i];
-            float3 wp;
+            Vector3 wp;
 
             // Fast 1-bone path (~90%+ of head vertices are 100% bound to the Head bone!)
-            if (bw.Weight1 <= 0.0001f)
+            if (bw.W1() <= 0.0001f)
             {
-                ref float3x4 m0 = ref _skinBones[i0];
-                wp = m0.c0 * lp.x + m0.c1 * lp.y + m0.c2 * lp.z + m0.c3;
+                wp = Affine.MulPoint(in _skinBones[i0], lp);
             }
             else
             {
-                int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-                int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-                int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-                float3x4 m =
-                    _skinBones[i0] * bw.Weight0 +
-                    _skinBones[i1] * bw.Weight1 +
-                    _skinBones[i2] * bw.Weight2 +
-                    _skinBones[i3] * bw.Weight3;
-                wp = m.c0 * lp.x + m.c1 * lp.y + m.c2 * lp.z + m.c3;
+                float3x4 m = Affine.Skin(_skinBones, in bw, boneCount);
+                wp = Affine.MulPoint(in m, lp);
             }
 
             _skinnedWorldPositions[i] = new Vector3(wp.x, wp.y, wp.z);
@@ -1302,43 +1290,23 @@ public sealed unsafe class SculptEngine
     private float3x4 ComputeHeadSkin3x4(int vertIdx, int boneCount)
     {
         PackedBonesWeights bw = _boneWeights[vertIdx];
-        int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
-        int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-        int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-        int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-        return _skinBones[i0] * bw.Weight0 +
-               _skinBones[i1] * bw.Weight1 +
-               _skinBones[i2] * bw.Weight2 +
-               _skinBones[i3] * bw.Weight3;
+        return Affine.Skin(_skinBones, in bw, boneCount);
     }
 
     private float3x4 ComputeBodySkin3x4(int vertIdx, int boneCount)
     {
         PackedBonesWeights bw = _bodyBoneWeights[vertIdx];
-        int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
-        int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-        int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-        int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-        return _bodySkinBones[i0] * bw.Weight0 +
-               _bodySkinBones[i1] * bw.Weight1 +
-               _bodySkinBones[i2] * bw.Weight2 +
-               _bodySkinBones[i3] * bw.Weight3;
+        return Affine.Skin(_bodySkinBones, in bw, boneCount);
     }
 
     private static Vector3 WorldVectorToLocal(in float3x4 skinMat, Vector3 worldVec)
     {
-        float3x3 lin = new float3x3(skinMat.c0, skinMat.c1, skinMat.c2);
-        float det = math.determinant(lin);
-        if (Mathf.Abs(det) < 1e-8f) return worldVec;
-        float3x3 inv = math.inverse(lin);
-        float3 r = math.mul(inv, new float3(worldVec.x, worldVec.y, worldVec.z));
-        return new Vector3(r.x, r.y, r.z);
+        return Affine.InverseMulVector(in skinMat, worldVec);
     }
 
     private static Vector3 LocalVectorToWorld(in float3x4 skinMat, Vector3 localVec)
     {
-        float3 r = math.mul(skinMat, new float4(localVec.x, localVec.y, localVec.z, 0f));
-        return new Vector3(r.x, r.y, r.z);
+        return Affine.MulVector(in skinMat, localVec);
     }
 
     private void ComputeWorldSymmetryPlane(out Vector3 origin, out Vector3 rightAxis)
@@ -1388,10 +1356,10 @@ public sealed unsafe class SculptEngine
         if (_skinBones != null && _skinBones.Length > 0 && _boneWeights != null && _headSymVertIdx < _vertexCount)
         {
             float3x4 headM = ComputeHeadSkin3x4(_headSymVertIdx, _skinBones.Length);
-            float3 orig3 = math.mul(headM, new float4(_meshCenter.x, _meshCenter.y, _meshCenter.z, 1f));
-            float3 right3 = math.normalizesafe(math.mul(headM, new float4(1f, 0f, 0f, 0f)), new float3(1f, 0f, 0f));
-            origin = new Vector3(orig3.x, orig3.y, orig3.z);
-            rightAxis = new Vector3(right3.x, right3.y, right3.z);
+            origin = Affine.MulPoint(in headM, _meshCenter);
+            Vector3 right3 = Affine.MulVector(in headM, Vector3.right);
+            float rl = right3.magnitude;
+            rightAxis = rl > 1e-12f ? right3 / rl : Vector3.right;
             return;
         }
         origin = _skinnedBounds.center;
@@ -1431,13 +1399,13 @@ public sealed unsafe class SculptEngine
             {
                 float3x4 rigMat = hasBoneOverrides
                     ? Plugin.Bones.ComputeFinalBoneMatrix(rig, rigIdx)
-                    : new Bone(rig.bones[rigIdx].localToWorldMatrix).boneTransform;
+                    : Affine.FromMatrix(rig.bones[rigIdx].localToWorldMatrix);
                 float3x4 bp = _bodyBindPoses[b];
-                _bodySkinBones[b] = mathExt.mul(in rigMat, in bp);
+                _bodySkinBones[b] = MulAffine(rigMat, bp);
             }
             else
             {
-                _bodySkinBones[b] = new float3x4(new float3(1, 0, 0), new float3(0, 1, 0), new float3(0, 0, 1), float3.zero);
+                _bodySkinBones[b] = Affine.Identity;
             }
         }
 
@@ -1464,26 +1432,18 @@ public sealed unsafe class SculptEngine
         {
             int i = _bodyRegionVerts[ri];
             PackedBonesWeights bw = _bodyBoneWeights[i];
-            int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
+            int i0 = bw.I0(); if (i0 >= boneCount) i0 = 0;
             Vector3 lp = _bodyMorphedLocalPositions[i];
-            float3 wp;
+            Vector3 wp;
 
-            if (bw.Weight1 <= 0.0001f)
+            if (bw.W1() <= 0.0001f)
             {
-                ref float3x4 m0 = ref _bodySkinBones[i0];
-                wp = m0.c0 * lp.x + m0.c1 * lp.y + m0.c2 * lp.z + m0.c3;
+                wp = Affine.MulPoint(in _bodySkinBones[i0], lp);
             }
             else
             {
-                int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-                int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-                int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-                float3x4 m =
-                    _bodySkinBones[i0] * bw.Weight0 +
-                    _bodySkinBones[i1] * bw.Weight1 +
-                    _bodySkinBones[i2] * bw.Weight2 +
-                    _bodySkinBones[i3] * bw.Weight3;
-                wp = m.c0 * lp.x + m.c1 * lp.y + m.c2 * lp.z + m.c3;
+                float3x4 m = Affine.Skin(_bodySkinBones, in bw, boneCount);
+                wp = Affine.MulPoint(in m, lp);
             }
 
             _bodyWorldPositions[i] = new Vector3(wp.x, wp.y, wp.z);
@@ -1506,23 +1466,7 @@ public sealed unsafe class SculptEngine
 
         int boneCount = _bodySkinBones.Length;
         PackedBonesWeights bw = _bodyBoneWeights[vertIdx];
-        int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
-        int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-        int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-        int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-
-        float3x4 m =
-            _bodySkinBones[i0] * bw.Weight0 +
-            _bodySkinBones[i1] * bw.Weight1 +
-            _bodySkinBones[i2] * bw.Weight2 +
-            _bodySkinBones[i3] * bw.Weight3;
-
-        Matrix4x4 mat = Matrix4x4.identity;
-        mat.SetColumn(0, new Vector4(m.c0.x, m.c0.y, m.c0.z, 0f));
-        mat.SetColumn(1, new Vector4(m.c1.x, m.c1.y, m.c1.z, 0f));
-        mat.SetColumn(2, new Vector4(m.c2.x, m.c2.y, m.c2.z, 0f));
-        mat.SetColumn(3, new Vector4(m.c3.x, m.c3.y, m.c3.z, 1f));
-        return mat;
+        return Affine.ToMatrix(Affine.Skin(_bodySkinBones, in bw, boneCount));
     }
 
     private Matrix4x4 ComputeVertexSkinMatrix4x4(int vertIdx)
@@ -1532,23 +1476,7 @@ public sealed unsafe class SculptEngine
 
         int boneCount = _skinBones.Length;
         PackedBonesWeights bw = _boneWeights[vertIdx];
-        int i0 = bw.Index0 < boneCount ? bw.Index0 : 0;
-        int i1 = bw.Index1 < boneCount ? bw.Index1 : 0;
-        int i2 = bw.Index2 < boneCount ? bw.Index2 : 0;
-        int i3 = bw.Index3 < boneCount ? bw.Index3 : 0;
-
-        float3x4 m =
-            _skinBones[i0] * bw.Weight0 +
-            _skinBones[i1] * bw.Weight1 +
-            _skinBones[i2] * bw.Weight2 +
-            _skinBones[i3] * bw.Weight3;
-
-        Matrix4x4 mat = Matrix4x4.identity;
-        mat.SetColumn(0, new Vector4(m.c0.x, m.c0.y, m.c0.z, 0f));
-        mat.SetColumn(1, new Vector4(m.c1.x, m.c1.y, m.c1.z, 0f));
-        mat.SetColumn(2, new Vector4(m.c2.x, m.c2.y, m.c2.z, 0f));
-        mat.SetColumn(3, new Vector4(m.c3.x, m.c3.y, m.c3.z, 1f));
-        return mat;
+        return Affine.ToMatrix(Affine.Skin(_skinBones, in bw, boneCount));
     }
 
     public float ComputeScreenBrushRadiusPx()
@@ -1602,7 +1530,6 @@ public sealed unsafe class SculptEngine
 
     private Vector3 ComputeAveragedSurfaceNormal(Vector3 center, float radius, bool body, Vector3 fallback)
     {
-        const int MaxSamples = 160;
         var chunks = body ? _bodyChunks : _headChunks;
         Vector3[] wp = body ? _bodyWorldPositions : _skinnedWorldPositions;
         int bc = body ? (_bodySkinBones?.Length ?? 0) : (_skinBones?.Length ?? 0);
@@ -1610,21 +1537,9 @@ public sealed unsafe class SculptEngine
 
         float r2 = radius * radius;
 
-        // Pass 1: count vertices inside the footprint (cheap distance checks only).
-        int inside = 0;
-        for (int c = 0; c < chunks.Length; c++)
-        {
-            var ch = chunks[c];
-            if (PointToAabbDistSq(center, ch.Min, ch.Max) > r2) continue;
-            var verts = ch.VertIndices;
-            for (int k = 0; k < verts.Length; k++)
-                if ((wp[verts[k]] - center).sqrMagnitude <= r2) inside++;
-        }
-        if (inside == 0) return fallback;
-
-        // Pass 2: evenly spaced subset, falloff-weighted skinned normals.
-        int stride = Mathf.Max(1, inside / MaxSamples);
-        int seen = 0;
+        // Every vertex in the footprint, weighted (1 - d^2/r^2)^2: the weight reaches zero smoothly at the rim, so the
+        // average is continuous while the idle animation moves vertices in and out of the brush. (A strided subset
+        // picked by running count re-shuffled whenever one vertex crossed the rim -> the ring tilt jumped every frame.)
         Vector3 sum = Vector3.zero;
         for (int c = 0; c < chunks.Length; c++)
         {
@@ -1635,9 +1550,9 @@ public sealed unsafe class SculptEngine
             {
                 int i = verts[k];
                 float d2 = (wp[i] - center).sqrMagnitude;
-                if (d2 > r2) continue;
-                if ((seen++ % stride) != 0) continue;
+                if (d2 >= r2) continue;
                 float w = 1f - d2 / r2;
+                w *= w;
                 sum += (body ? ComputeBodyWorldNormal(i, bc) : ComputeHeadWorldNormal(i, bc)) * w;
             }
         }
@@ -1659,6 +1574,63 @@ public sealed unsafe class SculptEngine
         return true;
     }
 
+    /// <summary>
+    /// Fast early-exit visibility test from <paramref name="camPos"/> to <paramref name="worldPt"/> against the
+    /// skinned head/body spatial chunks. Returns true on the first triangle strictly closer than <paramref name="worldPt"/>.
+    /// </summary>
+    public bool IsWorldPointOccluded(Vector3 camPos, Vector3 worldPt, float bias = 0.010f)
+    {
+        Vector3 toPt = worldPt - camPos;
+        float dist = toPt.magnitude;
+        float maxT = dist - bias;
+        if (maxT <= 0.01f) return false;
+
+        Vector3 rd = toPt / dist;
+        Ray ray = new Ray(camPos, rd);
+        bool checkHead = CanSculptHead && _headChunks != null && _headChunks.Length > 0 && _skinnedBounds.IntersectRay(ray);
+        bool checkBody = CanSculptBody && _bodyChunks != null && _bodyChunks.Length > 0 && _bodyRegionBounds.IntersectRay(ray);
+        if (!checkHead && !checkBody) return false;
+
+        Vector3 invRd = new Vector3(
+            Mathf.Abs(rd.x) > 1e-8f ? 1f / rd.x : 1e8f,
+            Mathf.Abs(rd.y) > 1e-8f ? 1f / rd.y : 1e8f,
+            Mathf.Abs(rd.z) > 1e-8f ? 1f / rd.z : 1e8f);
+
+        if (checkHead)
+        {
+            for (int c = 0; c < _headChunks.Length; c++)
+            {
+                var ch = _headChunks[c];
+                if (!RayIntersectsAabb(camPos, invRd, ch.Min, ch.Max, maxT)) continue;
+                var offs = ch.TriOffsets;
+                for (int k = 0; k < offs.Length; k++)
+                {
+                    int off = offs[k];
+                    if (RayTriangleIntersect(camPos, rd, _skinnedWorldPositions[_indices[off]], _skinnedWorldPositions[_indices[off + 1]], _skinnedWorldPositions[_indices[off + 2]], out float t, out _, out _) && t < maxT)
+                        return true;
+                }
+            }
+        }
+
+        if (checkBody)
+        {
+            for (int c = 0; c < _bodyChunks.Length; c++)
+            {
+                var ch = _bodyChunks[c];
+                if (!RayIntersectsAabb(camPos, invRd, ch.Min, ch.Max, maxT)) continue;
+                var offs = ch.TriOffsets;
+                for (int k = 0; k < offs.Length; k++)
+                {
+                    int off = offs[k];
+                    if (RayTriangleIntersect(camPos, rd, _bodyWorldPositions[_bodyIndices[off]], _bodyWorldPositions[_bodyIndices[off + 1]], _bodyWorldPositions[_bodyIndices[off + 2]], out float t, out _, out _) && t < maxT)
+                        return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     public void Update()
     {
         if (!SculptModeActive || !Plugin.NativeUI.IsOpen)
@@ -1676,6 +1648,7 @@ public sealed unsafe class SculptEngine
         if (Plugin.NativeUI.IsBrushPickerOpen || Plugin.NativeUI.ViewportCam.IsZBrushNavigating || Plugin.NativeUI.ViewportCam.IsResizingBrush)
         {
             if (_isStroking && !Input.GetMouseButton(0)) EndStroke();
+            _lastRaycastMouse = new Vector3(float.NaN, float.NaN, 0f);
             return;
         }
 
@@ -2146,10 +2119,8 @@ public sealed unsafe class SculptEngine
                 float3x4 hm = ComputeHeadSkin3x4(h, hbc);
                 float3x4 bm = ComputeBodySkin3x4(b, bbc);
 
-                float3 wpH3 = math.mul(hm, new float4(hLocal.x, hLocal.y, hLocal.z, 1f));
-                float3 wpB3 = math.mul(bm, new float4(bLocal.x, bLocal.y, bLocal.z, 1f));
-                Vector3 pH = new Vector3(wpH3.x, wpH3.y, wpH3.z);
-                Vector3 pB = new Vector3(wpB3.x, wpB3.y, wpB3.z);
+                Vector3 pH = Affine.MulPoint(in hm, hLocal);
+                Vector3 pB = Affine.MulPoint(in bm, bLocal);
 
                 Vector3 diff = pB - pH;
                 if (diff.sqrMagnitude < 1e-11f) continue;
@@ -2578,7 +2549,7 @@ public sealed unsafe class SculptEngine
         for (int i = 0; i < _vertexCount; i++)
         {
             Vector3 sd = _deltas[i];
-            Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMesh.Name, i) : Vector3.zero;
+            Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMeshName, i) : Vector3.zero;
             if (sd.sqrMagnitude > 1e-10f) modified++;
             Vector3 total = sd + fd;
             if (total.sqrMagnitude > 1e-10f)
@@ -2650,7 +2621,7 @@ public sealed unsafe class SculptEngine
             for (int i = 0; i < _bodyVertCount; i++)
             {
                 Vector3 sd = _bodyDeltas[i];
-                Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMesh.Name, i) : Vector3.zero;
+                Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
                 if (sd.sqrMagnitude > 1e-10f) bMod++;
                 Vector3 total = sd + md;
                 if (total.sqrMagnitude > 1e-10f) { bodyDirty[i] = true; anyBodyChange = true; }
@@ -2730,7 +2701,7 @@ public sealed unsafe class SculptEngine
         {
             for (int i = 0; i < _vertexCount; i++)
             {
-                Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMesh.Name, i) : Vector3.zero;
+                Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMeshName, i) : Vector3.zero;
                 _sculptedPositions[i] = _basePositions[i] + _deltas[i] + fd;
             }
             _headLocalDirty = true;
@@ -2739,7 +2710,7 @@ public sealed unsafe class SculptEngine
         {
             for (int i = 0; i < _bodyVertCount; i++)
             {
-                Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMesh.Name, i) : Vector3.zero;
+                Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
                 _bodySculptedPositions[i] = _bodyBasePositions[i] + _bodyDeltas[i] + md;
             }
             _bodyLocalDirty = true;
@@ -2755,7 +2726,7 @@ public sealed unsafe class SculptEngine
 
     private static void UploadMeshToKandraGpu(KandraMesh mesh, Vector3[] positions, Vector3[] normals, Vector3[] tangents, int vertCount, bool pristine)
     {
-        // Routed through the shared KandraGpu cache so Kandra mesh re-registrations (hero spawn, inventory
+        // v1.16.0: routed through the shared KandraGpu cache so Kandra mesh re-registrations (hero spawn, inventory
         // preview, LOD/gear swaps) re-show sculpts in the SAME frame instead of popping in seconds later.
         KandraGpu.Upload(mesh, positions, normals, tangents, vertCount, pristine, "Sculpt");
     }
@@ -2933,7 +2904,7 @@ public sealed unsafe class SculptEngine
                 if (EffectiveLockNeckSeam && _bodySeamLocked[i]) _bodyDeltas[i] = Vector3.zero;
                 else
                 {
-                    Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMesh.Name, i) : Vector3.zero;
+                    Vector3 md = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
                     _bodyDeltas[i] = imported[i] - _bodyBasePositions[i] - md;
                 }
             }
@@ -2949,7 +2920,7 @@ public sealed unsafe class SculptEngine
                 if (EffectiveLockNeckSeam && _neckLocked[i]) _deltas[i] = Vector3.zero;
                 else
                 {
-                    Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMesh.Name, i) : Vector3.zero;
+                    Vector3 fd = Plugin.FaceMorphs != null ? Plugin.FaceMorphs.GetMorphDelta(_activeMeshName, i) : Vector3.zero;
                     _deltas[i] = imported[i] - _basePositions[i] - fd;
                 }
             }

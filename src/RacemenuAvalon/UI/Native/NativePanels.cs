@@ -20,7 +20,7 @@ namespace RacemenuAvalon.UI.Native;
 /// - Always reads Plugin.ActiveState live inside closures (never captures a stale state object).
 /// - Face/Body morph sliders use MorphEngine.GetDefaultWeight() as default tick & Reset target.
 /// - Popover Revert restores vanilla cleanly when override started disabled.
-/// - Two-click Delete confirmation for presets, decrements _expandedOverlayIdx on earlier delete, hides Beard options on female heroes unless Cross-Gender is enabled.
+/// - Q6/Q7/Q8: Two-click Delete confirmation for presets, decrements _expandedOverlayIdx on earlier delete, hides Beard options on female heroes unless Cross-Gender is enabled.
 /// </summary>
 public sealed class NativePanels
 {
@@ -37,7 +37,7 @@ public sealed class NativePanels
     // Persistent collapsible states across rebuilds
     private readonly Dictionary<string, bool> _expanded = new Dictionary<string, bool>();
 
-    // Two-click delete confirmation for presets
+    // Q6: Two-click delete confirmation for presets
     private string _armedDeletePresetPath;
     private float _armedDeleteExpiresAt;
 
@@ -765,7 +765,7 @@ public sealed class NativePanels
         {
             if (!first)
             {
-                var gap = new GameObject("FSubGap", typeof(RectTransform), typeof(LayoutElement));
+                var gap = RuntimeCompat.NewGameObject("FSubGap", typeof(RectTransform), typeof(LayoutElement));
                 gap.transform.SetParent(slidersContainer, false);
                 var gLe = gap.GetComponent<LayoutElement>();
                 gLe.minHeight = 6f;
@@ -977,7 +977,7 @@ public sealed class NativePanels
 
         // Compact footer link to reset all parametric face sliders across all categories at once
         var footRow = NativeUIStyle.CreateFixedRow(host, 24f, 8f, forceExpandWidth: false);
-        var spacer = new GameObject("Sp", typeof(RectTransform), typeof(LayoutElement));
+        var spacer = RuntimeCompat.NewGameObject("Sp", typeof(RectTransform), typeof(LayoutElement));
         spacer.transform.SetParent(footRow.transform, false);
         spacer.GetComponent<LayoutElement>().flexibleWidth = 1f;
         NativeUIStyle.CreateTextLink("ResetAllFace", footRow.transform, "Reset All Face Sliders", () =>
@@ -1377,7 +1377,7 @@ public sealed class NativePanels
     public void BuildHairExtension(RectTransform host, TargetContext ctx, NativeRaceMenuHost owner, VCharacterCreatorTab tabView)
     {
         var state = Plugin.ActiveState;
-        bool showBeards = ctx.CurrentGender == Gender.Male || state.Assets.AllowCrossGender;
+        bool showBeards = ctx.CurrentGender == Gender.Male || state.Assets.AllowCrossGender; // Q8
 
         AppendCustomAssetSection(host, "Custom & Extra Hairs", CustomAssetCategory.Hair, state.Assets.HairAssetId, ctx, owner, tabView, includeCrossGenderVanilla: state.Assets.AllowCrossGender);
         if (showBeards)
@@ -1392,7 +1392,7 @@ public sealed class NativePanels
         int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
         if (idx >= 0 && idx < tpl.HairColorsCount)
         {
-            var cfg = tpl.HairColor(idx).config;
+            var cfg = RuntimeCompat.HairColorAt(tpl, idx).config;
             if (isBeard) ctx.Features.ChangeBeardColor(cfg);
             else ctx.Features.ChangeHairColor(cfg);
         }
@@ -1547,7 +1547,7 @@ public sealed class NativePanels
                 if (idx < curLayers.Count)
                 {
                     curLayers.RemoveAt(idx);
-                    // Keep expanded layer index aligned when deleting an earlier layer
+                    // Q7: Keep expanded layer index aligned when deleting an earlier layer
                     if (_expandedOverlayIdx == idx) _expandedOverlayIdx = -1;
                     else if (_expandedOverlayIdx > idx) _expandedOverlayIdx--;
                     Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace);
@@ -1794,7 +1794,7 @@ public sealed class NativePanels
                 loadB.GetComponent<LayoutElement>().minWidth = 62f;
                 loadB.GetComponent<LayoutElement>().preferredWidth = 62f;
 
-                // Two-click confirmation ("Delete?" for 2.5 seconds — re-arms if expired)
+                // Q6 + N8: Two-click confirmation ("Delete?" for 2.5 seconds — re-arms if expired!)
                 bool isArmed = _armedDeletePresetPath == preset.FilePath && Time.unscaledTime < _armedDeleteExpiresAt;
                 if (isArmed)
                 {
@@ -1827,7 +1827,7 @@ public sealed class NativePanels
             }
         }
 
-        // Collapsible Options (remembers expanded state; non-truncating option labels)
+        // Collapsible Options (remembers expanded state, non-truncating option labels)
         var optBody = CreateSubContainer(host, "PresetOptionsBody");
         NativeUIStyle.CreateCollapsibleHeader(host, "RaceMenu Options", optBody.gameObject, IsExpanded("preset_opts"), v => SetExpanded("preset_opts", v));
         optBody.SetAsLastSibling();

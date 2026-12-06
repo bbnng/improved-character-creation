@@ -9,11 +9,16 @@ using RacemenuAvalon.Core;
 using Unity.Collections;
 using Unity.Mathematics;
 using UnityEngine;
+#if IL2CPP
+using VertArray = Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStructArray<Awaken.Kandra.Data.CompressedVertex>;
+#else
+using VertArray = Awaken.Kandra.Data.CompressedVertex[];
+#endif
 
 namespace RacemenuAvalon.Engines;
 
 /// <summary>
-/// Single shared writer for Kandra's MeshManager._originalVerticesBuffer.
+/// Single shared writer for Kandra's MeshManager._originalVerticesBuffer (v1.16.0).
 /// Every customized vertex upload (SculptEngine head/body + BodyMorphEngine body/clothing) goes through here and is
 /// cached per KandraMesh. When Kandra (re-)registers a mesh (hero spawn after a load, inventory / character preview
 /// HeroRenderer, LOD or gear swaps) it re-uploads the vanilla vertices from disk; the MeshManager.RegisterMesh
@@ -25,11 +30,49 @@ public static class KandraGpu
 {
     private sealed class CachedVerts
     {
+        public KandraMesh Mesh;
+        public string MeshName;
         public int VertCount;
-        public CompressedVertex[] Data;
+        public VertArray Data;
+        public bool UploadedToGpu;
+        public uint LastUploadedStart;
+        public bool WasResidentLastTick;
     }
 
-    private static readonly Dictionary<KandraMesh, CachedVerts> Cache = new Dictionary<KandraMesh, CachedVerts>();
+    private static VertArray _scratch; // pristine uploads (not cached)
+
+    private static VertArray NewVerts(int count)
+    {
+#if IL2CPP
+        return new VertArray(count);
+#else
+        return new CompressedVertex[count];
+#endif
+    }
+
+    /// <summary>Copies the first <paramref name="count"/> packed vertices into Kandra's vertex buffer at <paramref name="start"/>.</summary>
+    private static void SendToGpu(GraphicsBuffer buffer, VertArray data, int start, int count)
+    {
+#if IL2CPP
+        buffer.SetData(new Il2CppSystem.Array(data.Pointer), 0, start, count); // IL2CPP array: uploaded straight from its native memory
+#else
+        var native = new NativeArray<CompressedVertex>(count, Allocator.Temp);
+        try
+        {
+            NativeArray<CompressedVertex>.Copy(data, native, count);
+            buffer.SetData(native, 0, start, count);
+        }
+        finally
+        {
+            native.Dispose();
+        }
+#endif
+    }
+
+    // Keyed by Unity InstanceID (int) instead of KandraMesh object reference so IL2CPP interop wrapper identity
+    // never misses a lookup and per-frame Tick() does zero managed-to-native Equals calls.
+    private static readonly Dictionary<int, CachedVerts> Cache = new Dictionary<int, CachedVerts>();
+    private static readonly List<int> _staleIds = new List<int>(4);
     private static RaceMenuState _cacheOwner;
     private static FieldInfo _origVertsBufferField;
 
@@ -39,7 +82,7 @@ public static class KandraGpu
     {
         if (mesh == null) return false;
         ValidateOwner();
-        return Cache.ContainsKey(mesh);
+        return Cache.ContainsKey(mesh.GetInstanceID());
     }
 
     private static void ValidateOwner()
@@ -60,13 +103,17 @@ public static class KandraGpu
 
     public static void Forget(KandraMesh mesh)
     {
-        if (mesh != null) Cache.Remove(mesh);
+        if (mesh != null) Cache.Remove(mesh.GetInstanceID());
     }
 
     private static GraphicsBuffer GetBuffer(KandraRendererManager mgr)
     {
-        _origVertsBufferField ??= AccessTools.Field(typeof(MeshManager), "_originalVerticesBuffer");
+#if IL2CPP
+        return mgr.MeshManager._originalVerticesBuffer; // interop exposes the private field as a property
+#else
+        _origVertsBufferField ??= RuntimeCompat.Field(typeof(MeshManager), "_originalVerticesBuffer");
         return _origVertsBufferField?.GetValue(mgr.MeshManager) as GraphicsBuffer;
+#endif
     }
 
     /// <summary>
@@ -79,27 +126,43 @@ public static class KandraGpu
         if (mesh == null || positions == null || normals == null || tangents == null || vertCount <= 0) return;
         ValidateOwner();
 
-        CompressedVertex[] packed = null;
+        int id = mesh.GetInstanceID();
+        CachedVerts entry = null;
+        VertArray packed;
         if (!pristine)
         {
-            if (!Cache.TryGetValue(mesh, out var entry) || entry.Data == null || entry.Data.Length != vertCount)
+            if (!Cache.TryGetValue(id, out entry) || entry.Data == null || entry.Data.Length != vertCount)
             {
-                entry = new CachedVerts { VertCount = vertCount, Data = new CompressedVertex[vertCount] };
-                Cache[mesh] = entry;
+                entry = new CachedVerts
+                {
+                    Mesh = mesh,
+                    MeshName = mesh.Name ?? mesh.name ?? "",
+                    VertCount = vertCount,
+                    Data = NewVerts(vertCount)
+                };
+                Cache[id] = entry;
             }
+            else
+            {
+                entry.Mesh = mesh;
+            }
+            entry.UploadedToGpu = false;
             packed = entry.Data;
-            for (int i = 0; i < vertCount; i++)
-            {
-                Vector3 p = positions[i];
-                Vector3 n = normals[i];
-                Vector3 t = tangents[i];
-                packed[i] = new CompressedVertex(new float3(p.x, p.y, p.z), new float3(n.x, n.y, n.z), new float3(t.x, t.y, t.z));
-            }
         }
         else
         {
-            Cache.Remove(mesh);
+            Cache.Remove(id);
+            if (_scratch == null || _scratch.Length < vertCount) _scratch = NewVerts(vertCount);
+            packed = _scratch;
         }
+        // One span over the whole buffer: per-element access of an IL2CPP array costs several native calls
+#if IL2CPP
+        Span<CompressedVertex> dst = packed.AsSpan();
+#else
+        Span<CompressedVertex> dst = packed;
+#endif
+        for (int i = 0; i < vertCount; i++)
+            dst[i] = Affine.Pack(positions[i], normals[i], tangents[i]);
 
         try
         {
@@ -109,34 +172,80 @@ public static class KandraGpu
             var buffer = GetBuffer(mgr);
             if (buffer == null) return;
 
-            var native = new NativeArray<CompressedVertex>(vertCount, Allocator.Temp);
-            try
+            SendToGpu(buffer, packed, (int)mem.verticesMemory.start, vertCount);
+            if (entry != null)
             {
-                if (packed != null)
-                {
-                    NativeArray<CompressedVertex>.Copy(packed, native, vertCount);
-                }
-                else
-                {
-                    for (int i = 0; i < vertCount; i++)
-                    {
-                        Vector3 p = positions[i];
-                        Vector3 n = normals[i];
-                        Vector3 t = tangents[i];
-                        native[i] = new CompressedVertex(new float3(p.x, p.y, p.z), new float3(n.x, n.y, n.z), new float3(t.x, t.y, t.z));
-                    }
-                }
-                buffer.SetData(native, 0, (int)mem.verticesMemory.start, vertCount);
-            }
-            finally
-            {
-                native.Dispose();
+                entry.UploadedToGpu = true;
+                entry.WasResidentLastTick = true;
+                entry.LastUploadedStart = mem.verticesMemory.start;
             }
         }
         catch (Exception ex)
         {
             Plugin.Log.LogWarning($"[{logTag}] GPU upload error: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Per-frame GPU residency check (zero cost when Cache is empty; 1-3 TryGetMeshMemory calls when active).
+    /// Guarantees cached customized meshes are pushed to Kandra's _originalVerticesBuffer the very frame they
+    /// register or relocate — even when Upload() ran before Kandra registered the mesh or when IL2CPP inlines
+    /// MeshManager.RegisterMesh so the Harmony postfix doesn't fire.
+    /// </summary>
+    public static void Tick()
+    {
+        if (Cache.Count == 0) return;
+        ValidateOwner();
+        if (Cache.Count == 0) return;
+
+        var mgr = KandraRendererManager.Instance;
+        if (mgr == null || mgr.MeshManager == null) return;
+        GraphicsBuffer buffer = null;
+
+        _staleIds.Clear();
+        foreach (var kv in Cache)
+        {
+            var entry = kv.Value;
+            if (entry.Mesh == null || entry.Data == null)
+            {
+                _staleIds.Add(kv.Key);
+                continue;
+            }
+
+            if (!mgr.MeshManager.TryGetMeshMemory(entry.Mesh, out var mem))
+            {
+                entry.UploadedToGpu = false;
+                entry.WasResidentLastTick = false;
+                continue;
+            }
+
+            if (!entry.UploadedToGpu || !entry.WasResidentLastTick || mem.verticesMemory.start != entry.LastUploadedStart)
+            {
+                if (entry.VertCount != entry.Mesh.vertexCount)
+                {
+                    _staleIds.Add(kv.Key);
+                    continue;
+                }
+
+                try
+                {
+                    buffer ??= GetBuffer(mgr);
+                    if (buffer == null) return;
+                    SendToGpu(buffer, entry.Data, (int)mem.verticesMemory.start, entry.VertCount);
+                    entry.UploadedToGpu = true;
+                    entry.WasResidentLastTick = true;
+                    entry.LastUploadedStart = mem.verticesMemory.start;
+                    Plugin.Log.LogInfo($"[KandraGpu] Synced '{entry.MeshName}' to GPU (start={mem.verticesMemory.start}, verts={entry.VertCount}).");
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"[KandraGpu] Tick sync failed for '{entry.MeshName}': {ex.Message}");
+                }
+            }
+        }
+
+        for (int i = 0; i < _staleIds.Count; i++)
+            Cache.Remove(_staleIds[i]);
     }
 
     /// <summary>Harmony prefix state: was the mesh already resident before this RegisterMesh call?</summary>
@@ -158,10 +267,11 @@ public static class KandraGpu
     {
         if (wasResident || mesh == null || Cache.Count == 0) return;
         ValidateOwner();
-        if (!Cache.TryGetValue(mesh, out var entry) || entry.Data == null) return;
+        int id = mesh.GetInstanceID();
+        if (!Cache.TryGetValue(id, out var entry) || entry.Data == null) return;
         if (entry.VertCount != mesh.vertexCount)
         {
-            Cache.Remove(mesh);
+            Cache.Remove(id);
             return;
         }
 
@@ -171,16 +281,10 @@ public static class KandraGpu
             if (mgr == null || mgr.MeshManager == null || !mgr.MeshManager.TryGetMeshMemory(mesh, out var mem)) return;
             var buffer = GetBuffer(mgr);
             if (buffer == null) return;
-            var native = new NativeArray<CompressedVertex>(entry.VertCount, Allocator.Temp);
-            try
-            {
-                NativeArray<CompressedVertex>.Copy(entry.Data, native, entry.VertCount);
-                buffer.SetData(native, 0, (int)mem.verticesMemory.start, entry.VertCount);
-            }
-            finally
-            {
-                native.Dispose();
-            }
+            SendToGpu(buffer, entry.Data, (int)mem.verticesMemory.start, entry.VertCount);
+            entry.UploadedToGpu = true;
+            entry.WasResidentLastTick = true;
+            entry.LastUploadedStart = mem.verticesMemory.start;
         }
         catch (Exception ex)
         {

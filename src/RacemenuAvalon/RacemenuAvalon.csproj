@@ -4,8 +4,8 @@
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>RacemenuAvalon</AssemblyName>
     <Product>Improved Character Creation</Product>
-    <Version>0.8.0</Version>
-    <InformationalVersion>b0.8</InformationalVersion>
+    <Version>0.8.1</Version>
+    <InformationalVersion>b0.8.1</InformationalVersion>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>disable</Nullable>
@@ -19,7 +19,7 @@
     <ManagedDir>$(GameDir)\Fall of Avalon_Data\Managed</ManagedDir>
     <BepInExCoreDir>$(GameDir)\BepInEx\core</BepInExCoreDir>
     <!-- When the installed game is the IL2CPP build (no Managed\ folder), compile against saved Mono reference copies:
-         Tainted Grail Modding\GameRefs\Mono\{Managed, BepInEx\core} (outside the repo, never committed). -->
+         GameRefs\Mono\{Managed, BepInEx\core} (outside the repo, never committed). -->
     <MonoRefsDir Condition="'$(MonoRefsDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\GameRefs\Mono</MonoRefsDir>
     <ManagedDir Condition="!Exists('$(ManagedDir)\TG.Main.dll') And Exists('$(MonoRefsDir)\Managed\TG.Main.dll')">$(MonoRefsDir)\Managed</ManagedDir>
     <BepInExCoreDir Condition="!Exists('$(BepInExCoreDir)\BepInEx.dll') And Exists('$(MonoRefsDir)\BepInEx\core\BepInEx.dll')">$(MonoRefsDir)\BepInEx\core</BepInExCoreDir>

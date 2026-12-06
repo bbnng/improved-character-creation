@@ -17,6 +17,9 @@ namespace RacemenuAvalon.UI.Native;
 /// </summary>
 public sealed class SculptOverlayGraphic : MaskableGraphic
 {
+#if IL2CPP
+    public SculptOverlayGraphic(System.IntPtr ptr) : base(ptr) { }
+#endif
     public Camera CanvasCamera;
 
     private const int MaxUiVerts = 64000;
@@ -63,9 +66,15 @@ public sealed class SculptOverlayGraphic : MaskableGraphic
     private Matrix4x4 _lastVP;
     private Rect _lastPixelRect, _lastLocalRect;
 
+#if IL2CPP
+    public override void Awake() // interop exposes these as public
+#else
     protected override void Awake()
+#endif
     {
-        base.Awake();
+#if !IL2CPP
+        base.Awake(); // IL2CPP: the interop base call dispatches virtually back into this override (stack overflow); UIBehaviour.Awake is empty anyway
+#endif
         raycastTarget = false;
     }
 
@@ -105,7 +114,11 @@ public sealed class SculptOverlayGraphic : MaskableGraphic
         SetVerticesDirty();
     }
 
+#if IL2CPP
+    public override void OnPopulateMesh(VertexHelper vh) // interop exposes these as public
+#else
     protected override void OnPopulateMesh(VertexHelper vh)
+#endif
     {
         vh.Clear();
 

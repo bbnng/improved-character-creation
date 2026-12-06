@@ -24,10 +24,10 @@ public sealed class MuscleRegionDef
 }
 
 /// <summary>
-/// Precision parametric 3D body-mesh vertex morphing engine for Kandra meshes.
+/// Precision parametric 3D body-mesh vertex morphing engine for Kandra meshes (v1.16.0).
 /// Deforms BOTH high-level proportion regions (Boulder Deltoids, Front Upper Torso, Front Chest/Bust, Rear Glutes)
 /// AND 47 granular anatomical muscle regions across the entire realistic human body (Body + fitted clothing/loincloth).
-/// Every region is evaluated in a mirror-symmetric canonical BIND-POSE space (built from the meshes' own
+/// v1.16.0: every region is evaluated in a mirror-symmetric canonical BIND-POSE space (built from the meshes' own
 /// bind poses, not the idle-animation frame), placed from proportional rig landmarks + measured skin surfaces, and
 /// faded to exactly zero on the Head/Body neck seam so the seam can never tear.
 /// </summary>
@@ -1501,7 +1501,7 @@ public sealed unsafe class BodyMorphEngine
 
         if (!BuildCanonicalSpace(ctx, rig, headRenderer))
         {
-            Plugin.Log.LogWarning("[BodyMorph] Could not derive a bind-pose anatomical frame; body morphs disabled for this rig.");
+            Plugin.Log.LogWarning($"[BodyMorph] Could not derive a bind-pose anatomical frame; body morphs disabled for this rig ({_canonDiag}).");
             _meshes.Clear();
             _byName.Clear();
             _boundSignature = 0;
@@ -1571,8 +1571,11 @@ public sealed unsafe class BodyMorphEngine
         return map;
     }
 
+    private string _canonDiag = "";
+
     private bool BuildCanonicalSpace(TargetContext ctx, KandraRig rig, KandraRenderer headRenderer)
     {
+        _canonDiag = "no rig";
         Transform[] bones = rig.bones;
         var tfToIdx = new Dictionary<Transform, int>(bones.Length);
         var anchorIdx = new int[(int)Anchor.Count];
@@ -1620,6 +1623,11 @@ public sealed unsafe class BodyMorphEngine
 
         bool Has(Anchor a) => hasPos[(int)a];
         Vector3 P(Anchor a) => bindPos[(int)a];
+        {
+            int nA = 0, nP = 0;
+            for (int a = 0; a < anchorIdx.Length; a++) { if (anchorIdx[a] >= 0) nA++; if (hasPos[a]) nP++; }
+            _canonDiag = $"ref='{refMesh.Mesh?.Name}', anchors={nA}/{anchorIdx.Length}, bindPositions={nP}, bones={bones.Length}";
+        }
 
         // 3. Anatomical axes in bind space
         Vector3 rightRaw = Vector3.zero;
@@ -2027,7 +2035,8 @@ public sealed unsafe class BodyMorphEngine
             var usedBones = r.rendererData.bones;
             if (rig == null || rig.bones == null || usedBones == null) return null;
 
-            var data = mesh.ReadSerializedData(rawBytes);
+            var data = KandraMeshBlob.Load(mesh);
+            if (data == null) return null;
             int vc = mesh.vertexCount;
             int bpCount = mesh.bindposesCount;
             int boneCount = Mathf.Min(bpCount, usedBones.Length);
@@ -2044,7 +2053,7 @@ public sealed unsafe class BodyMorphEngine
                 MorphDeltas = new Vector3[vc],
                 FinalPositions = new Vector3[vc],
                 FinalNormals = new Vector3[vc],
-                Indices = new ushort[rawIndices.Length],
+                Indices = new ushort[data.Indices.Length],
                 BoneWeights = new PackedBonesWeights[vc],
                 BindPoses = new float3x4[bpCount],
                 UsedBones = new ushort[boneCount],
@@ -2062,22 +2071,22 @@ public sealed unsafe class BodyMorphEngine
 
             for (int i = 0; i < vc; i++)
             {
-                CompressedVertex cv = data.vertices[(uint)i];
-                float3 p = cv.position;
-                float3 n = cv.Normal;
-                float3 t = cv.Tangent;
+                CompressedVertex cv = data.Vertices[i];
+                Vector3 p = cv.Pos();
+                Vector3 n = cv.Nrm();
+                Vector3 t = cv.Tan();
                 mm.BasePositions[i] = new Vector3(p.x, p.y, p.z);
                 mm.BaseNormals[i] = new Vector3(n.x, n.y, n.z).normalized;
                 mm.BaseTangents[i] = new Vector3(t.x, t.y, t.z).normalized;
                 mm.FinalPositions[i] = mm.BasePositions[i];
                 mm.FinalNormals[i] = mm.BaseNormals[i];
-                mm.BoneWeights[i] = data.boneWeights[(uint)i];
+                mm.BoneWeights[i] = data.BoneWeights[i];
             }
 
             for (int b = 0; b < bpCount; b++)
-                mm.BindPoses[b] = data.bindposes[(uint)b];
-            for (uint i = 0; i < rawIndices.Length; i++)
-                mm.Indices[i] = rawIndices[i];
+                mm.BindPoses[b] = data.BindPoses[b];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                mm.Indices[i] = data.Indices[i];
             for (int b = 0; b < boneCount; b++)
                 mm.UsedBones[b] = usedBones[b];
 
@@ -2126,10 +2135,10 @@ public sealed unsafe class BodyMorphEngine
                     if (isLegL[idx]) lL += wt;
                     if (isLegR[idx]) lR += wt;
                 }
-                Accum(bw.Index0, bw.Weight0);
-                Accum(bw.Index1, bw.Weight1);
-                Accum(bw.Index2, bw.Weight2);
-                Accum(bw.Index3, bw.Weight3);
+                Accum(bw.I0(), bw.W0());
+                Accum(bw.I1(), bw.W1());
+                Accum(bw.I2(), bw.W2());
+                Accum(bw.I3(), bw.W3());
                 mm.ArmWeightL[i] = aL;
                 mm.ArmWeightR[i] = aR;
                 mm.ArmBoneWeight[i] = aL + aR;

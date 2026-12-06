@@ -276,7 +276,7 @@ public sealed class GeneralUndoHistory
         int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
         if (idx >= 0 && idx < tpl.HairColorsCount)
         {
-            var cfg = tpl.HairColor(idx).config;
+            var cfg = RuntimeCompat.HairColorAt(tpl, idx).config;
             if (isBeard) ctx.Features.ChangeBeardColor(cfg);
             else ctx.Features.ChangeHairColor(cfg);
         }

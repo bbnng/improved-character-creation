@@ -13,7 +13,7 @@ namespace RacemenuAvalon.Engines;
 /// Applies unlimited full-spectrum RGBA/HSV color & shader overrides directly to instanced
 /// Kandra materials for Skin, Eyes, Eyebrows, Hair, Beard, and 4-channel Face/Body Tattoos.
 /// Also reads exact live vanilla colors so color chips & popovers ALWAYS match the character's
-/// active color by default.
+/// active color by default (v1.8.0).
 /// </summary>
 public sealed class ColorOverrideEngine
 {
@@ -92,7 +92,7 @@ public sealed class ColorOverrideEngine
         Color bestTint = Color.white;
         for (int i = 0; i < tpl.SkinColorsCount; i++)
         {
-            var sc = tpl.SkinColor(i);
+            var sc = RuntimeCompat.SkinColorAt(tpl, i);
             float tintSum = sc.tint.r + sc.tint.g + sc.tint.b;
             float uiSum = sc.ui.r + sc.ui.g + sc.ui.b;
             if (uiSum > 0.1f && tintSum > bestSum)
@@ -127,7 +127,7 @@ public sealed class ColorOverrideEngine
             int idx = cc.GetSkinColorIndex();
             if (idx >= 0 && idx < tpl.SkinColorsCount)
             {
-                var sc = tpl.SkinColor(idx);
+                var sc = RuntimeCompat.SkinColorAt(tpl, idx);
                 if (sc.ui.r + sc.ui.g + sc.ui.b > 0.05f)
                     return new Color(sc.ui.r, sc.ui.g, sc.ui.b, 1f);
                 return new Color(sc.tint.r, sc.tint.g, sc.tint.b, 1f);
@@ -165,7 +165,7 @@ public sealed class ColorOverrideEngine
             int idx = cc.GetEyeColorIndex();
             if (idx >= 0 && idx < tpl.EyeColorsCount)
             {
-                var ec = tpl.EyeColor(idx);
+                var ec = RuntimeCompat.EyeColorAt(tpl, idx);
                 if (ec.tint.r + ec.tint.g + ec.tint.b > 0.05f && (ec.tint.r < 0.98f || ec.tint.g < 0.98f || ec.tint.b < 0.98f))
                     return new Color(ec.tint.r, ec.tint.g, ec.tint.b, 1f);
                 if (ec.ui.r + ec.ui.g + ec.ui.b > 0.05f)
@@ -273,7 +273,7 @@ public sealed class ColorOverrideEngine
             int idx = isFace ? cc.GetFaceTattooColorIndex() : cc.GetBodyTattooColorIndex();
             if (idx >= 0 && idx < tpl.TattooColorsCount)
             {
-                var col = tpl.TattooColors(idx);
+                var col = RuntimeCompat.TattooColorAt(tpl, idx);
                 Color c = (col.ui.r + col.ui.g + col.ui.b > 0.02f) ? col.ui : col.tint;
                 return new Color(c.r, c.g, c.b, 1f);
             }
@@ -346,7 +346,7 @@ public sealed class ColorOverrideEngine
         if (tpl == null) return list;
         for (int i = 0; i < tpl.SkinColorsCount; i++)
         {
-            var sc = tpl.SkinColor(i);
+            var sc = RuntimeCompat.SkinColorAt(tpl, i);
             Color ui = HasAuthoredColor(sc.ui) ? sc.ui : sc.tint;
             ui.a = 1f;
             list.Add(new ColorPresetSwatch(ui, ui));
@@ -361,7 +361,7 @@ public sealed class ColorOverrideEngine
         if (tpl == null) return list;
         for (int i = 0; i < tpl.EyeColorsCount; i++)
         {
-            var ec = tpl.EyeColor(i);
+            var ec = RuntimeCompat.EyeColorAt(tpl, i);
             Color ui = HasAuthoredColor(ec.ui) ? ec.ui : ec.tint;
             Color tint = HasAuthoredColor(ec.tint) ? ec.tint : ui;
             ui.a = 1f;
@@ -378,7 +378,7 @@ public sealed class ColorOverrideEngine
         if (tpl == null) return list;
         for (int i = 0; i < tpl.HairColorsCount; i++)
         {
-            var hc = tpl.HairColor(i);
+            var hc = RuntimeCompat.HairColorAt(tpl, i);
             bool hasConfig = hc.config != null;
             CharacterHairColor data = hasConfig ? hc.config.data : default;
             Color diffuse = hasConfig
@@ -401,7 +401,7 @@ public sealed class ColorOverrideEngine
         if (tpl == null) return list;
         for (int i = 0; i < tpl.TattooColorsCount; i++)
         {
-            var tc = tpl.TattooColors(i);
+            var tc = RuntimeCompat.TattooColorAt(tpl, i);
             Color ui = HasAuthoredColor(tc.ui) ? tc.ui : tc.tint;
             Color tint = HasAuthoredColor(tc.tint) ? tc.tint : ui;
             ui.a = 1f;
@@ -419,7 +419,7 @@ public sealed class ColorOverrideEngine
         if (cc == null || tpl == null) return false;
         int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
         if (idx < 0 || idx >= tpl.HairColorsCount) return false;
-        var hc = tpl.HairColor(idx).config;
+        var hc = RuntimeCompat.HairColorAt(tpl, idx).config;
         if (hc == null) return false;
         data = hc.data;
         return true;

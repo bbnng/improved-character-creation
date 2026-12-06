@@ -107,7 +107,7 @@ public sealed class MorphEngine
     public void ScanTarget(TargetContext ctx, bool force = false, bool snapshotAllAsVanilla = false)
     {
         if (ctx == null || !ctx.IsValid) return;
-        // B3: Always re-scan when _snapshotDirty or snapshotAllAsVanilla is set!
+        // Always re-scan when _snapshotDirty or snapshotAllAsVanilla is set.
         if (!force && !_snapshotDirty && !snapshotAllAsVanilla && _lastScannedRoot == ctx.RootObject && _discovered.Count > 0) return;
 
         bool rootChanged = _lastScannedRoot != ctx.RootObject;
@@ -140,7 +140,7 @@ public sealed class MorphEngine
                 if (!_byName.TryGetValue(shapeName, out var entry))
                 {
                     float rawW = renderer.HasBlendshape(i) ? NormalizeWeight(renderer.GetBlendshapeWeight(i)) : 0f;
-                    // B3: When vanilla preset just settled (snapshotAllAsVanilla), mesh holds pure vanilla -> capture all!
+                    // When vanilla preset just settled (snapshotAllAsVanilla), mesh holds pure vanilla -> capture all.
                     bool isOverridden = !snapshotAllAsVanilla && activeMorphs != null && activeMorphs.ContainsKey(shapeName);
                     if ((rootChanged || _snapshotDirty || snapshotAllAsVanilla || !_vanillaSnapshot.ContainsKey(shapeName)) && !isOverridden)
                         _vanillaSnapshot[shapeName] = rawW;
@@ -297,7 +297,7 @@ public sealed class MorphEngine
     }
 
     /// <summary>
-    /// Applies the state's blendshape overrides (and the BodyFat body shape) straight onto every Kandra renderer
+    /// v1.16.0: applies the state's blendshape overrides (and the BodyFat body shape) straight onto every Kandra renderer
     /// under <paramref name="root"/>. Used right inside BlendShapesFeature.Spawn for the in-world hero and for
     /// HeroRenderer previews (inventory / character sheet), so face shapes never pop in a few frames later.
     /// </summary>

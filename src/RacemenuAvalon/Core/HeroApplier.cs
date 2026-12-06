@@ -1,11 +1,16 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using Awaken.Kandra;
 using Awaken.Kandra.Managers;
+using Awaken.TG.MVC;
+using Awaken.TG.Main.Character.Features;
 using Awaken.TG.Main.Fights.NPCs;
 using Awaken.TG.Main.Heroes;
 using Awaken.TG.Main.Heroes.CharacterCreators;
 using Awaken.TG.Main.Heroes.CharacterCreators.Data;
+using Awaken.TG.Main.UI.HeroRendering;
+using Awaken.TG.Main.UI.RawImageRendering;
 using Cysharp.Threading.Tasks;
 using HarmonyLib;
 using UnityEngine;
@@ -14,7 +19,7 @@ namespace RacemenuAvalon.Core;
 
 /// <summary>
 /// Orchestrates applying the full RaceMenuState (Vanilla Creator Selections -> Custom Assets -> Morphs ->
-/// BodyFat -> Colors -> Overlays -> Sculpts -> Bones) onto the active TargetContext. Re-application after
+/// BodyFat -> Colors -> Overlays -> Sculpts -> Bones) onto the active TargetContext. v1.16.0: re-application after
 /// loads / spawns is READINESS-driven - it fires in the very frame Kandra finishes registering the hero's meshes
 /// (instead of after fixed 0.35-1.25 s timers that raced the streaming and visibly popped in).
 /// </summary>
@@ -23,20 +28,33 @@ public sealed class HeroApplier
     private bool _applying;
     public bool IsApplying => _applying;
 
-    // Readiness-driven (not timer-driven) re-application
+    // v1.16.0: readiness-driven (not timer-driven) re-application + continuous in-world/preview watcher
     private bool _pending;
     private float _pendingNotBefore;
     private float _pendingDeadline;
     private float _partialReadySince = -1f;
     private int _lastAppliedSignature;
-    private int _settleStep = -1;
-    private float _settleAt;
-    private static readonly float[] SettleDelays = { 0.15f, 0.5f, 1.5f, 4.0f };
+    private float _nextWatchAt;
+    private const float WatchIntervalSeconds = 0.25f;
+
+    // Preview (Inventory / Character Sheet / Transmog / PhotoMode) watcher state
+    private int _lastPreviewId;
+    private int _lastPreviewSig;
+    private bool _previewApplying;
 
     private static FieldInfo _fPresetData;
     private static FieldInfo _fPresetIndex;
     private static FieldInfo _fChangingLock;
     private static MethodInfo _mRefreshPreset;
+
+    /// <summary>Clears cached signatures on save load / character switch so both in-world and preview re-apply cleanly.</summary>
+    public void ResetWatchers()
+    {
+        _lastAppliedSignature = 0;
+        _lastPreviewId = 0;
+        _lastPreviewSig = 0;
+        _partialReadySince = -1f;
+    }
 
     /// <summary>
     /// Legacy entry point kept for callers: now means "apply as soon as the target is READY, but not before
@@ -66,7 +84,8 @@ public sealed class HeroApplier
 
         if (_pending)
         {
-            if (now < _pendingNotBefore || _applying) return;
+            if (now < _pendingNotBefore) return;
+            if (_applying) return;
 
             var ctx = Plugin.Target;
             if (!ctx.Refresh())
@@ -75,39 +94,119 @@ public sealed class HeroApplier
                 return;
             }
 
-            bool ready = IsTargetReady(ctx, out bool coreReady);
+            // While the game is mid-TryReloadBodyWithEquips (perspective swap / equip reload / scene load), wait!
+            if (!ctx.IsCharacterCreator)
+            {
+                var vhc = Hero.Current?.VHeroController;
+                if (vhc != null && vhc.InBodyLoading && now <= _pendingDeadline)
+                    return;
+            }
+
+            bool expectHead = ctx.IsCharacterCreator || Hero.TppActive;
+            bool ready = IsTargetReady(ctx, out bool coreReady, requireActive: expectHead, requireHead: expectHead);
             if (!ready && now <= _pendingDeadline)
             {
                 if (!coreReady) return;
-                // Some renderers are live: give stragglers (gear, LODs) a brief 100ms window, then apply immediately -
-                // late meshes are picked up by the settle passes / KandraGpu cache with zero multi-second pop-in.
+                // Some renderers are live: give stragglers (gear, LODs) a brief 150ms window, then apply immediately -
+                // late meshes are picked up by the continuous watcher / KandraGpu.Tick with zero multi-second pop-in.
                 if (_partialReadySince < 0f) _partialReadySince = now;
-                if (now - _partialReadySince < 0.10f) return;
+                if (now - _partialReadySince < 0.15f) return;
             }
 
             _pending = false;
             _partialReadySince = -1f;
             _lastAppliedSignature = ComputeTargetSignature(ctx);
-            _settleStep = 0;
-            _settleAt = now + SettleDelays[0];
+            _nextWatchAt = now + WatchIntervalSeconds;
             // Custom assets are re-applied too (idempotent): hairs / beards / eyes / brows / skins / tattoos persist
             // across load, respawn, TPP/FPP switches and body reloads.
             ApplyAllAsync(ctx, Plugin.ActiveState, includeAssets: true).Forget();
             return;
         }
 
-        // Settle passes: re-apply ONLY if renderers/meshes changed after the first apply (late gear, async LOD swaps)
-        if (_settleStep >= 0 && now >= _settleAt)
-        {
-            _settleStep++;
-            _settleAt = _settleStep < SettleDelays.Length ? now + SettleDelays[_settleStep] : 0f;
-            if (_settleStep >= SettleDelays.Length) _settleStep = -1;
+        // Continuous lightweight watcher (every 0.25s while in-world):
+        // Catches FPP -> TPP switches, late Addressables head/hair spawns, helmet unequip, cutscenes, AND
+        // Inventory / Character Sheet / Transmog / PhotoMode previews even if a Harmony hook was inlined or fired early.
+        if (now < _nextWatchAt || _applying) return;
+        _nextWatchAt = now + WatchIntervalSeconds;
 
-            var ctx = Plugin.Target;
-            if (ctx.Refresh() && ComputeTargetSignature(ctx) != _lastAppliedSignature)
-                RequestApplyWhenReady(0f);
+        var state = Plugin.ActiveState;
+        if (state == null || (Plugin.NativeUI != null && Plugin.NativeUI.IsAttached)) return;
+
+        var curCtx = Plugin.Target;
+        if (curCtx.Refresh() && !curCtx.IsCharacterCreator)
+        {
+            var vhc = Hero.Current?.VHeroController;
+            if (vhc == null || !vhc.InBodyLoading)
+            {
+                int sig = ComputeTargetSignature(curCtx);
+                bool sigChanged = sig != _lastAppliedSignature;
+                bool headNeedsGpu = false;
+                if (!sigChanged && NeedsHeadGpu(state))
+                {
+                    var head = curCtx.FindHeadRenderer();
+                    if (head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
+                        headNeedsGpu = true;
+                }
+
+                if (sigChanged || headNeedsGpu)
+                {
+                    RequestApplyWhenReady(0f);
+                    return;
+                }
+            }
         }
+
+        WatchActivePreviewRenderer(state);
     }
+
+    private void WatchActivePreviewRenderer(RaceMenuState state)
+    {
+        if (_previewApplying) return;
+        try
+        {
+            HeroRendererBase preview = World.Any<HeroRenderer>();
+            if (preview == null || preview.HasBeenDiscarded)
+                preview = World.Any<WorldHeroRenderer>();
+            if (preview == null || preview.HasBeenDiscarded)
+            {
+                _lastPreviewId = 0;
+                _lastPreviewSig = 0;
+                return;
+            }
+
+            // Never interfere with CharacterCreator's own HeroRenderer
+            var cc = Plugin.NativeUI?.ActiveCreatorModel ?? World.Any<CharacterCreator>();
+            if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(preview, cc.HeroRenderer))
+                return;
+
+            if (preview.IsLoading) return;
+            var bf = preview.BodyFeatures();
+            if (bf == null) return;
+            var pCtx = TargetContext.FromBodyFeatures(bf);
+            if (pCtx == null || !pCtx.IsValid) return;
+
+            int pid = pCtx.RootObject.GetInstanceID();
+            int psig = ComputeTargetSignature(pCtx);
+            bool headNeedsGpu = false;
+            if (NeedsHeadGpu(state))
+            {
+                var head = pCtx.FindHeadRenderer();
+                if (head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
+                    headNeedsGpu = true;
+            }
+
+            if (pid != _lastPreviewId || psig != _lastPreviewSig || headNeedsGpu)
+            {
+                _lastPreviewId = pid;
+                _lastPreviewSig = psig;
+                ApplyToPreviewAsync(bf, state).Forget();
+            }
+        }
+        catch { }
+    }
+
+    private static bool NeedsHeadGpu(RaceMenuState state) =>
+        Engines.SculptEngine.HasAnySculptDeltas(state) || HasActiveFaceMorphs(state);
 
     private static int ComputeTargetSignature(TargetContext ctx)
     {
@@ -126,15 +225,17 @@ public sealed class HeroApplier
 
     /// <summary>
     /// The target is ready when its rig exists and Kandra has fully registered (GPU-uploaded) every ACTIVE renderer.
-    /// Disabled renderers (e.g. the first-person-hidden head) never block: applying while they are hidden still fills
-    /// the KandraGpu cache, so the instant they register (inventory preview, camera switch) they show customized.
-    /// <paramref name="coreReady"/> = at least one active renderer is live (or nothing is active at all).
+    /// Disabled renderers (e.g. the first-person-hidden head) never block unless <paramref name="requireActive"/> is set.
+    /// <paramref name="coreReady"/> = at least one active renderer is live (or nothing is active at all when !requireActive).
     /// </summary>
-    private static bool IsTargetReady(TargetContext ctx, out bool coreReady)
+    private static bool IsTargetReady(TargetContext ctx, out bool coreReady, bool requireActive = false, bool requireHead = false)
     {
         coreReady = false;
         var mgr = KandraRendererManager.Instance;
         if (mgr == null || mgr.MeshManager == null || ctx.Rig == null || ctx.Rig.bones == null || ctx.Rig.bones.Length == 0)
+            return false;
+
+        if (requireHead && ctx.FindHeadRenderer() == null)
             return false;
 
         int total = 0, active = 0, live = 0;
@@ -147,9 +248,11 @@ public sealed class HeroApplier
             if (mgr.IsRegistered(r.RenderingId) && mgr.MeshManager.TryGetMeshMemory(r.rendererData.mesh, out _))
                 live++;
         }
-        coreReady = live > 0 || (total > 0 && active == 0);
-        // When active == 0 (e.g. first-person camera hiding body/head), apply immediately once renderers exist so
-        // KandraGpu.Cache is populated on frame 1 before the player opens Inventory or switches camera!
+
+        if (requireActive && active == 0)
+            return false;
+
+        coreReady = live > 0 || (!requireActive && total > 0 && active == 0);
         return total > 0 && live == active;
     }
 
@@ -218,6 +321,10 @@ public sealed class HeroApplier
             Plugin.FaceMorphs.ApplyAll(ctx, state);
             Plugin.Assets.NotifyHeadShapeChanged(ctx);
 
+            var head = ctx.FindHeadRenderer();
+            string headName = head?.rendererData.mesh != null ? head.rendererData.mesh.Name : "none";
+            Plugin.Log.LogInfo($"[HeroApplier] Applied profile (creator={ctx.IsCharacterCreator}, tpp={Hero.TppActive}, renderers={ctx.Renderers.Length}, head='{headName}', gpuCached={Engines.KandraGpu.CachedMeshCount}).");
+
             if (isPresetLoad)
                 Plugin.NativeUI.OnPresetLoadFinished();
         }
@@ -238,9 +345,9 @@ public sealed class HeroApplier
             var tpl = cc.Template;
             if (tpl == null) return;
 
-            _fPresetData ??= AccessTools.Field(typeof(CharacterCreator), "_presetData");
-            _fPresetIndex ??= AccessTools.Field(typeof(CharacterCreator), "_presetIndex");
-            _fChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fPresetData ??= RuntimeCompat.Field(typeof(CharacterCreator), "_presetData");
+            _fPresetIndex ??= RuntimeCompat.Field(typeof(CharacterCreator), "_presetIndex");
+            _fChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             _mRefreshPreset ??= AccessTools.Method(typeof(CharacterCreator), "RefreshPreset");
             if (_fPresetData == null || _mRefreshPreset == null) return;
 
@@ -322,42 +429,41 @@ public sealed class HeroApplier
     /// </summary>
     public async UniTaskVoid ApplyToPreviewAsync(Awaken.TG.Main.Character.Features.BodyFeatures previewFeatures, RaceMenuState state)
     {
-        if (previewFeatures == null || state == null) return;
+        if (previewFeatures == null || state == null || _previewApplying) return;
+        _previewApplying = true;
         try
         {
-            var ctx = TargetContext.FromBodyFeatures(previewFeatures);
-            if (ctx == null || !ctx.IsValid)
+            // Wait until the preview body and its head renderer are spawned and registered in Kandra BEFORE
+            // checking what needs GPU upload (previously checked head on frame 0 and exited early if null!).
+            TargetContext ctx = null;
+            float deadline = Time.unscaledTime + 3.0f;
+            while (Time.unscaledTime < deadline)
             {
-                await UniTask.Yield();
+                if (previewFeatures.HasBeenDiscarded) return;
                 ctx = TargetContext.FromBodyFeatures(previewFeatures);
-                if (ctx == null || !ctx.IsValid) return;
+                if (ctx != null && ctx.IsValid && IsTargetReady(ctx, out _, requireActive: true, requireHead: true))
+                    break;
+                await UniTask.Yield();
             }
 
-            // 1. Cheap per-instance CPU/material overrides (morph weights, custom assets, colors, overlays) — <0.1ms when cached
+            if (previewFeatures.HasBeenDiscarded) return;
+            ctx = TargetContext.FromBodyFeatures(previewFeatures);
+            if (ctx == null || !ctx.IsValid) return;
+
+            // 1. Per-instance CPU/material overrides (morph weights, body fat, custom assets, colors, overlays)
             Plugin.Morphs.ApplyAllToRoot(ctx.RootObject, state);
+            Plugin.Bones.ApplyBodyFatBlendshape(ctx, state.BodyFat);
             Plugin.Assets.ApplySelectedToPreview(ctx, state);
             Plugin.Colors.ApplyAll(ctx, state.Colors);
             if (state.FaceOverlays.Count > 0 || state.BodyOverlays.Count > 0)
                 Plugin.Overlays.ApplyAll(ctx, state);
 
-            // 2. Check whether any GPU vertex work is actually needed (skip entirely if empty or already cached in KandraGpu!)
+            // 2. GPU vertex overrides (sculpts, body morphs, face morphs) — populate KandraGpu.Cache whenever uncached
             var head = ctx.FindHeadRenderer();
             var headMesh = head?.rendererData.mesh;
             bool needSculpt = Engines.SculptEngine.HasAnySculptDeltas(state) && headMesh != null && !Engines.KandraGpu.IsCached(headMesh);
             bool needFace = HasActiveFaceMorphs(state) && headMesh != null && !Engines.KandraGpu.IsCached(headMesh);
             bool needBody = HasActiveBodyMorphs(state) && HasUncachedBodyMesh(ctx, head);
-
-            if (!needSculpt && !needFace && !needBody)
-                return;
-
-            // Only wait for Kandra GPU registration when we actually need to upload uncached vertex buffers
-            float deadline = Time.unscaledTime + 2.0f;
-            while (!IsTargetReady(ctx, out _) && Time.unscaledTime < deadline)
-            {
-                await UniTask.Yield();
-                ctx = TargetContext.FromBodyFeatures(previewFeatures);
-                if (ctx == null || !ctx.IsValid) return;
-            }
 
             if (needSculpt)
                 Plugin.Sculpt.ApplyStateToTarget(ctx, state);
@@ -367,10 +473,18 @@ public sealed class HeroApplier
                 Plugin.FaceMorphs.ApplyAll(ctx, state);
             if (needSculpt || needFace)
                 Plugin.Assets.NotifyHeadShapeChanged(ctx);
+
+            _lastPreviewId = ctx.RootObject.GetInstanceID();
+            _lastPreviewSig = ComputeTargetSignature(ctx);
+            Plugin.Log.LogInfo($"[HeroApplier] Applied profile to Preview (renderers={ctx.Renderers.Length}, head='{(headMesh != null ? headMesh.Name : "none")}', sculpt={needSculpt}, face={needFace}, body={needBody}, gpuCached={Engines.KandraGpu.CachedMeshCount}).");
         }
         catch (Exception ex)
         {
             Plugin.Log.LogWarning($"[HeroApplier] ApplyToPreviewAsync failed: {ex.Message}");
+        }
+        finally
+        {
+            _previewApplying = false;
         }
     }
 

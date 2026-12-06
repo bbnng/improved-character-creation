@@ -1849,7 +1849,7 @@ public sealed class CustomAssetRegistry
             Gender g = entry.GenderFilter != Gender.None ? entry.GenderFilter : ctx.CurrentGender;
             var f = ctx.Features;
             f.MutableSetterAsyncLock = true;
-            try { f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, new FaceSkinTexturesFeature(tpl.FaceSkin(g, entry.VanillaIndex))); }
+            try { f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, RuntimeCompat.NewFaceSkin(tpl.FaceSkin(g, entry.VanillaIndex))); }
             finally { f.MutableSetterAsyncLock = false; }
             return;
         }
@@ -1917,7 +1917,7 @@ public sealed class CustomAssetRegistry
                 var tpl = TargetContext.GetTemplate();
                 int idx = ctx.ActiveCreator != null ? ctx.ActiveCreator.GetFaceSkinIndex() : (state?.Vanilla?.Captured ?? false ? state.Vanilla.FaceSkin : -1);
                 if (tpl != null && idx >= 0 && idx < tpl.FaceSkinCount)
-                    f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, new FaceSkinTexturesFeature(tpl.FaceSkin(ctx.CurrentGender, idx)));
+                    f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, RuntimeCompat.NewFaceSkin(tpl.FaceSkin(ctx.CurrentGender, idx)));
                 else if (f.FaceSkin != null)
                     f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, f.FaceSkin.Copy());
             }
@@ -1944,12 +1944,12 @@ public sealed class CustomAssetRegistry
             if (isFace)
             {
                 var tat = tpl.FaceTattoos(entry.VanillaIndex);
-                ctx.Features.FaceTattoo = tat.data != null ? new FaceTattooFeature(new TattooConfig(tat.data, col)) : null;
+                ctx.Features.FaceTattoo = tat.data != null ? RuntimeCompat.NewFaceTattoo(tat.data, col) : null;
             }
             else
             {
                 var tat = tpl.BodyTattoos(entry.VanillaIndex);
-                ctx.Features.BodyTattoo = tat.data != null ? new BodyTattooFeature(new TattooConfig(tat.data, col)) : null;
+                ctx.Features.BodyTattoo = tat.data != null ? RuntimeCompat.NewBodyTattoo(tat.data, col) : null;
             }
             return;
         }
@@ -1995,7 +1995,7 @@ public sealed class CustomAssetRegistry
         if (cc != null && tpl != null)
         {
             int idx = isFace ? cc.GetFaceTattooColorIndex() : cc.GetBodyTattooColorIndex();
-            if (idx >= 0 && idx < tpl.TattooColorsCount) return tpl.TattooColors(idx).tint;
+            if (idx >= 0 && idx < tpl.TattooColorsCount) return RuntimeCompat.TattooColorAt(tpl, idx).tint;
         }
         return new Color(0.14f, 0.12f, 0.11f, 1f);
     }
@@ -2040,18 +2040,18 @@ public sealed class CustomAssetRegistry
             : (state?.Vanilla?.Captured ?? false ? (isFace ? state.Vanilla.FaceTattoo : state.Vanilla.BodyTattoo) : -1);
         int colIdx = cc != null ? (isFace ? cc.GetFaceTattooColorIndex() : cc.GetBodyTattooColorIndex())
             : (state?.Vanilla?.Captured ?? false ? (isFace ? state.Vanilla.FaceTattooColor : state.Vanilla.BodyTattooColor) : 0);
-        Color col = colIdx >= 0 && colIdx < tpl.TattooColorsCount ? tpl.TattooColors(colIdx).tint : new Color(0.14f, 0.12f, 0.11f, 1f);
+        Color col = colIdx >= 0 && colIdx < tpl.TattooColorsCount ? RuntimeCompat.TattooColorAt(tpl, colIdx).tint : new Color(0.14f, 0.12f, 0.11f, 1f);
         if (isFace)
         {
             if (idx < 0 || idx >= tpl.FaceTattooCount) { ctx.Features.FaceTattoo = null; return; }
-            var tat = tpl.FaceTattoos(idx);
-            ctx.Features.FaceTattoo = tat.data != null ? new FaceTattooFeature(new TattooConfig(tat.data, col)) : null;
+            var tat = RuntimeCompat.FaceTattooAt(tpl, idx);
+            ctx.Features.FaceTattoo = tat.data != null ? RuntimeCompat.NewFaceTattoo(tat.data, col) : null;
         }
         else
         {
             if (idx < 0 || idx >= tpl.BodyTattooCount) { ctx.Features.BodyTattoo = null; return; }
-            var tat = tpl.BodyTattoos(idx);
-            ctx.Features.BodyTattoo = tat.data != null ? new BodyTattooFeature(new TattooConfig(tat.data, col)) : null;
+            var tat = RuntimeCompat.BodyTattooAt(tpl, idx);
+            ctx.Features.BodyTattoo = tat.data != null ? RuntimeCompat.NewBodyTattoo(tat.data, col) : null;
         }
     }
 

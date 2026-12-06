@@ -12,6 +12,9 @@ namespace RacemenuAvalon.UI.Native;
 /// </summary>
 public sealed class BrushRingGraphic : MaskableGraphic
 {
+#if IL2CPP
+    public BrushRingGraphic(System.IntPtr ptr) : base(ptr) { }
+#endif
     private const int Segments = 72;
     private const float CoreHalfWidth = 0.9f;
     private const float HaloHalfWidth = 2.1f;
@@ -38,9 +41,15 @@ public sealed class BrushRingGraphic : MaskableGraphic
     private const int CrossingSubdiv = 16;
     private const float FusePixels = 1.5f; // cut width at the crossing (UI units), independent of ring size
 
+#if IL2CPP
+    public override void Awake() // interop exposes these as public
+#else
     protected override void Awake()
+#endif
     {
-        base.Awake();
+#if !IL2CPP
+        base.Awake(); // IL2CPP: the interop base call dispatches virtually back into this override (stack overflow); UIBehaviour.Awake is empty anyway
+#endif
         raycastTarget = false;
     }
 
@@ -93,7 +102,11 @@ public sealed class BrushRingGraphic : MaskableGraphic
 
     private Vector2 PointAt(float ang) => _axisA * Mathf.Cos(ang) + _axisB * Mathf.Sin(ang);
 
+#if IL2CPP
+    public override void OnPopulateMesh(VertexHelper vh) // interop exposes these as public
+#else
     protected override void OnPopulateMesh(VertexHelper vh)
+#endif
     {
         vh.Clear();
 

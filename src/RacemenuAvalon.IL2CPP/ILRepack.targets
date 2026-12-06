@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Merges the managed Newtonsoft.Json into RacemenuAvalon.dll (internalized) so the IL2CPP build ships as ONE dll and never
+     clashes with the game's interop Newtonsoft.Json. Picked up automatically by ILRepack.Lib.MSBuild.Task. -->
+<Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <Target Name="ILRepacker" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <InputAssemblies Include="$(OutputPath)$(AssemblyName).dll" />
+      <InputAssemblies Include="$(OutputPath)Newtonsoft.Json.dll" />
+      <LibraryPath Include="$(BepInExCoreDir)" />
+      <LibraryPath Include="$(InteropDir)" />
+    </ItemGroup>
+    <ILRepack
+      Parallel="true"
+      Internalize="true"
+      InputAssemblies="@(InputAssemblies)"
+      LibraryPath="@(LibraryPath)"
+      TargetKind="Dll"
+      OutputFile="$(OutputPath)$(AssemblyName).dll" />
+  </Target>
+</Project>

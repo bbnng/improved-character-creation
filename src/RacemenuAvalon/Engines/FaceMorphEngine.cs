@@ -32,7 +32,7 @@ public sealed class FaceSliderDef
 }
 
 /// <summary>
-/// Precision parametric 3D facial vertex morphing engine for Kandra meshes.
+/// Precision parametric 3D facial vertex morphing engine for Kandra meshes (v1.18.0).
 /// Deforms Head skin, Eyeballs, Eyebrows, Eyelashes, Teeth, Beard, and Hairline in a mirror-symmetric
 /// canonical bind-pose space derived from the rig's own bind poses and measured directly from the character's
 /// live eyeball, nose, lip, chin, cheekbone, jaw, and ear geometry.
@@ -151,6 +151,10 @@ public sealed unsafe class FaceMorphEngine
         public ushort[] UsedBones;
         public int BoneCount;
         public float[] SlotWeight;
+        public PackedBonesWeights[] Weights;   // per vertex (companion meshes only)
+        // Hair / beard on their own (physics) strand bones: canonical displacement -> bind-space displacement through the
+        // vertex's CURRENT skinning, so its on-screen motion matches the skin's (null = plain CanonToMesh is exact)
+        public Matrix4x4[] PoseFixSlot;        // per bone slot, single-bone fast path
 
         public Vector3[] CanonPositions;
         public Vector3[] CanonNormals;
@@ -250,6 +254,8 @@ public sealed unsafe class FaceMorphEngine
     private float _browSideDown = 0.004f;
     // Head skin spatial lookup (bind canonical): vertex hash grid + vertex -> incident skin triangles (CSR)
     private const float SkinGridCell = 0.007f;
+    private Transform[] _rigBones;
+    private int _headDomSlot = -1;
     private const float HairGuardRange = 0.010f; // beard closer than this to the skin keeps its clearance above it
     // Hair within HairRideFull of the scalp moves exactly with the skin patch under it (fading out by HairRideMax), so all
     // hair layers move as one piece with the scalp: no parting opening up / scalp showing through when skull sliders
@@ -557,6 +563,7 @@ public sealed unsafe class FaceMorphEngine
                 bool hasBrowRig = fm.BrowW != null;
                 bool hasBrowDisp = hasBrowRig && fm.BrowDispValid;
                 bool isHead = fm == _headMesh;
+                bool poseFix = !isHead && PreparePoseFix(fm);
                 // Lashes / beard / hair ride on the head skin they sit on (bind-time anchors): requires the head's canonical
                 // displacement of THIS evaluation (the head is always _meshes[0]; its own lashes are resolved in pass 2).
                 bool follow = fm.FollowIdx != null && (isHead || headCanonValid);
@@ -653,7 +660,9 @@ public sealed unsafe class FaceMorphEngine
                     Vector3 disp = cd[i];
                     if (disp.sqrMagnitude > 1e-12f)
                     {
-                        fm.MorphDeltas[i] = fm.CanonToMesh.MultiplyVector(disp * protect);
+                        fm.MorphDeltas[i] = poseFix
+                            ? PoseFixedDelta(fm, i, disp * protect)
+                            : fm.CanonToMesh.MultiplyVector(disp * protect);
                         fm.VertDirty[i] = true;
                         meshHasMorph = true;
                     }
@@ -1018,13 +1027,15 @@ public sealed unsafe class FaceMorphEngine
     // BROWS (runtime): rigid eyebrow shell + skin sliding along the skull
     // =========================================================================
     //
-    // Design notes:
-    //  * The eyebrow is a ~31mm-tall hair-card shell whose alpha reaches its bottom row (~3.4mm above the eye).
-    //    Using a band ramp that starts higher than the shell stretches the lower shell triangles vertically.
-    //  * Pure +Y translation on a curved skull pushes moved skin out of the forehead surface and creates a hard
-    //    shading ledge along the shell's top/outer edge.
-    // Approach: (1) in-plane motion (x/y) is weighted by a static footprint weight that is 1 on every shell vertex (and the
-    // skin under it), (2) Z is re-derived from the original front surface at the destination (the brow slides over the bone,
+    // Why the old band field failed (measured offline on Mesh_MaleHead_CharacterCreator_*_HeadRandom_Full):
+    //  * The eyebrow is a 31mm-tall hair-card shell whose alpha reaches its bottom row. The old plateau started 13.6mm above
+    //    the eye while the shell starts 3.4mm above it, so the lower brow rows sat in a 4.5mm ramp that had to absorb 11.5mm:
+    //    shell triangles stretched 3.6x vertically (screenshot 1).
+    //  * Pure +Y translation of the brow band on a skull that curves backwards pushed the moved skin up to 4.7mm OUT of the
+    //    forehead surface and 3.7mm into it at the band's top/outer edge -> the hard shading ledge across the forehead
+    //    exactly at the moved shell's top edge (screenshot 2).
+    // Now: (1) in-plane motion (x/y) is weighted by a static footprint weight that is exactly 1 on every shell vertex (and the
+    // skin under it), (2) Z is re-derived from the ORIGINAL front surface at the destination (the brow slides over the bone,
     // so no ledge/bulge and the shell keeps its offset), (3) a projected fold check scales the move down per side when the
     // skin between brow and eyelid has no room left, (4) the shell is attached to its skin triangle and pushed out if any
     // slider/sculpt would let the skin poke through it.
@@ -1361,6 +1372,75 @@ public sealed unsafe class FaceMorphEngine
         c = sp * sx * ct + cp * sy * st;
         d = -sp * sx * st + cp * sy * ct;
         return true;
+    }
+
+    /// <summary>
+    /// Hair / beard meshes are often skinned to their own strand bones (MagicaCloth), whose CURRENT pose differs from the
+    /// bind pose relative to the head. A displacement written in bind space is rotated by each vertex's skinning before it
+    /// shows, so a single bind-time canon->mesh matrix made strands move in the wrong direction (scalp showing through,
+    /// the hair splitting at the parting). Per bone slot: C = inv(boneSkin) * headSkin * canonToHead (linear parts).
+    /// Returns false (plain CanonToMesh) when every bone is within ~0.5 deg / 0.5% of the bind relation.
+    /// </summary>
+    private bool PreparePoseFix(FaceMeshData fm)
+    {
+        fm.PoseFixSlot = null;
+        if (fm.Weights == null || fm.BoneCount == 0 || _rigBones == null || _headDomSlot < 0) return false;
+        int hRig = _headMesh.UsedBones[_headDomSlot];
+        if (hRig >= _rigBones.Length || _rigBones[hRig] == null) return false;
+        Matrix4x4 headSkin = _rigBones[hRig].localToWorldMatrix * ToMatrix(in _headMesh.BindPoses[_headDomSlot]);
+        Matrix4x4 world = Linear(headSkin * _headMesh.CanonToMesh); // canonical vector -> world vector (as the skin moves)
+
+        var fix = new Matrix4x4[fm.BoneCount];
+        bool any = false;
+        Matrix4x4 plain = Linear(fm.CanonToMesh);
+        for (int b = 0; b < fm.BoneCount; b++)
+        {
+            int ri = fm.UsedBones[b];
+            Transform t = ri < _rigBones.Length ? _rigBones[ri] : null;
+            if (t == null) { fix[b] = plain; continue; }
+            Matrix4x4 boneSkin = Linear(t.localToWorldMatrix * ToMatrix(in fm.BindPoses[b]));
+            if (Mathf.Abs(boneSkin.determinant) < 1e-12f) { fix[b] = plain; continue; }
+            fix[b] = boneSkin.inverse * world;
+            if (!any && fm.SlotWeight[b] > 0f)
+            {
+                for (int c = 0; c < 3 && !any; c++)
+                {
+                    Vector3 e = c == 0 ? Vector3.right : c == 1 ? Vector3.up : Vector3.forward;
+                    Vector3 a = fix[b].MultiplyVector(e), q = plain.MultiplyVector(e);
+                    if ((a - q).sqrMagnitude > 1e-4f * Mathf.Max(q.sqrMagnitude, 1e-12f)) any = true;
+                }
+            }
+        }
+        if (!any) return false;
+        fm.PoseFixSlot = fix;
+        return true;
+    }
+
+    private static Matrix4x4 Linear(Matrix4x4 m)
+    {
+        m.m03 = 0f; m.m13 = 0f; m.m23 = 0f;
+        m.m30 = 0f; m.m31 = 0f; m.m32 = 0f; m.m33 = 1f;
+        return m;
+    }
+
+    private static Vector3 PoseFixedDelta(FaceMeshData fm, int i, Vector3 canonDelta)
+    {
+        VertKind k = fm.Kinds[i];
+        if (k != VertKind.Hair && k != VertKind.Beard) return fm.CanonToMesh.MultiplyVector(canonDelta);
+        var fix = fm.PoseFixSlot;
+        PackedBonesWeights bw = fm.Weights[i];
+        int bc = fix.Length;
+        if (bw.W1() <= 0.0001f)
+            return bw.I0() < bc ? fix[bw.I0()].MultiplyVector(canonDelta) : fm.CanonToMesh.MultiplyVector(canonDelta);
+        // Blended skinning: the exact inverse of the blended matrix is approximated by blending the per-bone fixes
+        // (exact for a single bone; strand weights are near-rigid, so the error is negligible).
+        Vector3 r = Vector3.zero;
+        float wsum = 0f;
+        if (bw.I0() < bc) { r += fix[bw.I0()].MultiplyVector(canonDelta) * bw.W0(); wsum += bw.W0(); }
+        if (bw.I1() < bc) { r += fix[bw.I1()].MultiplyVector(canonDelta) * bw.W1(); wsum += bw.W1(); }
+        if (bw.I2() < bc && bw.W2() > 0f) { r += fix[bw.I2()].MultiplyVector(canonDelta) * bw.W2(); wsum += bw.W2(); }
+        if (bw.I3() < bc && bw.W3() > 0f) { r += fix[bw.I3()].MultiplyVector(canonDelta) * bw.W3(); wsum += bw.W3(); }
+        return wsum > 1e-4f ? r / wsum : fm.CanonToMesh.MultiplyVector(canonDelta);
     }
 
     private void UpdateHeadCurrentCanon()
@@ -2494,7 +2574,8 @@ public sealed unsafe class FaceMorphEngine
             var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
             if (!rawBytes.IsValid || !rawIndices.IsValid) return null;
 
-            var data = mesh.ReadSerializedData(rawBytes);
+            var data = KandraMeshBlob.Load(mesh);
+            if (data == null) return null;
             int vc = mesh.vertexCount;
             if (vc <= 0) return null;
 
@@ -2529,32 +2610,37 @@ public sealed unsafe class FaceMorphEngine
             fm.SlotWeight = new float[bc];
             for (int b = 0; b < bc; b++)
             {
-                fm.BindPoses[b] = data.bindposes[(uint)b];
+                fm.BindPoses[b] = data.BindPoses[b];
                 fm.UsedBones[b] = used[b];
             }
 
             for (int i = 0; i < vc; i++)
             {
-                CompressedVertex cv = data.vertices[(uint)i];
-                float3 p = cv.position;
-                float3 n = cv.Normal;
-                float3 t = cv.Tangent;
+                CompressedVertex cv = data.Vertices[i];
+                Vector3 p = cv.Pos();
+                Vector3 n = cv.Nrm();
+                Vector3 t = cv.Tan();
                 fm.BasePositions[i] = new Vector3(p.x, p.y, p.z);
                 fm.BaseNormals[i] = new Vector3(n.x, n.y, n.z).normalized;
                 fm.BaseTangents[i] = new Vector3(t.x, t.y, t.z).normalized;
                 fm.Kinds[i] = defaultKind;
                 fm.SeamProtect[i] = 1f;
 
-                var bw = data.boneWeights[(uint)i];
-                if (bw.Index0 < bc) fm.SlotWeight[bw.Index0] += bw.Weight0;
-                if (bw.Index1 < bc) fm.SlotWeight[bw.Index1] += bw.Weight1;
-                if (bw.Index2 < bc) fm.SlotWeight[bw.Index2] += bw.Weight2;
-                if (bw.Index3 < bc) fm.SlotWeight[bw.Index3] += bw.Weight3;
+                var bw = data.BoneWeights[i];
+                if (!isPrimaryHead)
+                {
+                    fm.Weights ??= new PackedBonesWeights[vc];
+                    fm.Weights[i] = bw;
+                }
+                if (bw.I0() < bc) fm.SlotWeight[bw.I0()] += bw.W0();
+                if (bw.I1() < bc) fm.SlotWeight[bw.I1()] += bw.W1();
+                if (bw.I2() < bc) fm.SlotWeight[bw.I2()] += bw.W2();
+                if (bw.I3() < bc) fm.SlotWeight[bw.I3()] += bw.W3();
             }
 
-            fm.Indices = new ushort[rawIndices.Length];
-            for (uint i = 0; i < rawIndices.Length; i++)
-                fm.Indices[i] = rawIndices[i];
+            fm.Indices = new ushort[data.Indices.Length];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                fm.Indices[i] = data.Indices[i];
 
             // Classify submesh vertices on primary Head mesh (Eyes, Eyebrows, Eyelashes, Teeth, Skin)
             if (isPrimaryHead && mesh.submeshes != null && mesh.submeshes.Length > 0)
@@ -2813,6 +2899,8 @@ public sealed unsafe class FaceMorphEngine
         int headRigIdx = _headMesh.UsedBones[headSlot];
         Transform headTf = headRigIdx < bones.Length ? bones[headRigIdx] : null;
         if (headTf == null) return false;
+        _rigBones = bones;
+        _headDomSlot = headSlot;
 
         // Derive metres-per-bind-unit from Head bone skinning transform
         Matrix4x4 headBind = ToMatrix(in _headMesh.BindPoses[headSlot]);
@@ -3020,11 +3108,12 @@ public sealed unsafe class FaceMorphEngine
 
             var rawBytes = mgr.StreamingManager.LoadMeshData(bMesh);
             if (!rawBytes.IsValid) continue;
-            var data = bMesh.ReadSerializedData(rawBytes);
+            var data = KandraMeshBlob.Load(bMesh);
+            if (data == null) continue;
 
             Vector3 BPos(int ri)
             {
-                float3x4 bp = data.bindposes[(uint)bSlots[ri]];
+                float3x4 bp = data.BindPoses[bSlots[ri]];
                 return ToMatrix(in bp).inverse.MultiplyPoint3x4(Vector3.zero);
             }
 
@@ -3043,7 +3132,7 @@ public sealed unsafe class FaceMorphEngine
 
             // Transform Body-bind axes into Head-bind space via shared bone:
             // P_head = inv(BP_head[s]) * BP_body[s] * P_body
-            float3x4 bodyBpShared = data.bindposes[(uint)bSlots[sharedBone]];
+            float3x4 bodyBpShared = data.BindPoses[bSlots[sharedBone]];
             Matrix4x4 bodyToHead = ToMatrix(in _headMesh.BindPoses[headSlots[sharedBone]]).inverse * ToMatrix(in bodyBpShared);
 
             right = bodyToHead.MultiplyVector(bRight).normalized;

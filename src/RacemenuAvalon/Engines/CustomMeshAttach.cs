@@ -85,7 +85,8 @@ public static class HeadBindingCache
         var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
         var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
         if (!rawBytes.IsValid || !rawIndices.IsValid) return null;
-        var data = mesh.ReadSerializedData(rawBytes);
+        var data = KandraMeshBlob.Load(mesh);
+        if (data == null) return null;
         int vc = mesh.vertexCount;
         var hr = new HeadReference
         {
@@ -94,25 +95,25 @@ public static class HeadBindingCache
             Normals = new Vector3[vc],
             Uvs = new Vector2[vc],
             Kinds = new byte[vc],
-            Indices = new int[rawIndices.Length]
+            Indices = new int[data.Indices.Length]
         };
         for (int i = 0; i < vc; i++)
         {
-            CompressedVertex cv = data.vertices[(uint)i];
-            float3 p = cv.position, n = cv.Normal;
+            CompressedVertex cv = data.Vertices[i];
+            Vector3 p = cv.Pos(), n = cv.Nrm();
             hr.Positions[i] = new Vector3(p.x, p.y, p.z);
             hr.Normals[i] = new Vector3(n.x, n.y, n.z).normalized;
-            float2 uv = data.additionalData[(uint)i].UV;
+            Vector2 uv = data.Additional[i].Uv();
             hr.Uvs[i] = new Vector2(uv.x, uv.y);
         }
-        for (uint i = 0; i < rawIndices.Length; i++) hr.Indices[i] = rawIndices[i];
+        for (uint i = 0; i < data.Indices.Length; i++) hr.Indices[i] = data.Indices[i];
 
         int bpCount = mesh.bindposesCount;
         var used = r.rendererData.bones;
         int bc = used != null ? Mathf.Min(bpCount, used.Length) : 0;
         usedBones = new ushort[bc];
         bindposes = new float3x4[bc];
-        for (int b = 0; b < bc; b++) { usedBones[b] = used[b]; bindposes[b] = data.bindposes[(uint)b]; }
+        for (int b = 0; b < bc; b++) { usedBones[b] = used[b]; bindposes[b] = data.BindPoses[b]; }
 
         // Classify head submeshes (eyes / brows / lashes / teeth) exactly like the face slider engine does
         if (ctx != null && mesh.submeshes != null)
@@ -197,20 +198,19 @@ public static class HeadBindingCache
             var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
             if (!rawBytes.IsValid) return Array.Empty<Vector3[]>();
             var result = new Vector3[bsCount][];
-            var bsArray = mesh.ReadBlendshapesData(rawBytes, Allocator.Temp);
+            var bsArray = KandraMeshBlob.Load(mesh, withBlendshapes: true)?.Blendshapes ?? Array.Empty<PackedBlendshapeDatum[]>();
             try
             {
                 for (uint s = 0; s < bsArray.Length && s < bsCount; s++)
                 {
-                    var bsData = bsArray[s].data;
+                    var bsData = bsArray[s];
                     Vector3[] arr = null;
                     for (int a = 0; a < headIdx.Length; a++)
                     {
                         int v = headIdx[a];
                         if (v < 0 || v >= bsData.Length) continue;
-                        PackedBlendshapeDatum d = bsData[(uint)v];
-                        uint3 halfBits = new uint3(d.packedPositionDelta.x & 0xFFFFu, d.packedPositionDelta.x >> 16, d.packedPositionDelta.y & 0xFFFFu);
-                        float3 delta = math.f16tof32(halfBits);
+                        PackedBlendshapeDatum d = bsData[v];
+                        Vector3 delta = KandraMeshBlob.DecodeDelta(d);
                         if (delta.x == 0f && delta.y == 0f && delta.z == 0f) continue;
                         arr ??= new Vector3[headIdx.Length];
                         arr[a] = new Vector3(delta.x, delta.y, delta.z);
@@ -220,7 +220,7 @@ public static class HeadBindingCache
             }
             finally
             {
-                bsArray.Dispose();
+                // managed copy: nothing to dispose
             }
             return result;
         }
@@ -272,7 +272,7 @@ public static class HairMaterialFactory
         try
         {
             if (Array.IndexOf(m.shader.keywordSpace.keywordNames, "KANDRA_SKINNING") >= 0)
-                m.SetKeyword(new LocalKeyword(m.shader, "KANDRA_SKINNING"), false);
+                m.DisableKeyword("KANDRA_SKINNING");
         }
         catch { }
     }
@@ -408,8 +408,8 @@ public static class HairMaterialFactory
         if (features == null) return null;
         try
         {
-            _fHairConfig ??= AccessTools.Field(typeof(BodyFeatures), "_hairConfig");
-            _fBeardConfig ??= AccessTools.Field(typeof(BodyFeatures), "_beardConfig");
+            _fHairConfig ??= RuntimeCompat.Field(typeof(BodyFeatures), "_hairConfig");
+            _fBeardConfig ??= RuntimeCompat.Field(typeof(BodyFeatures), "_beardConfig");
             var cfg = (isBeard ? _fBeardConfig : _fHairConfig)?.GetValue(features) as HairConfig;
             if (cfg == null && isBeard) cfg = _fHairConfig?.GetValue(features) as HairConfig;
             return cfg;
@@ -426,6 +426,9 @@ public static class HairMaterialFactory
 /// </summary>
 public sealed class RmCustomMeshFollower : MonoBehaviour
 {
+#if IL2CPP
+    public RmCustomMeshFollower(System.IntPtr ptr) : base(ptr) { }
+#endif
     public sealed class Part
     {
         public MeshFilter Filter;
@@ -510,6 +513,10 @@ public sealed class RmCustomMeshFollower : MonoBehaviour
             visible = HeadRenderer.enabled && HeadRenderer.gameObject.activeInHierarchy;
         if (visible && Features != null && CoverType != CoverType.None)
         {
+#if IL2CPP
+            {
+                CoverType cover = Features._aggregatedCover; // interop property over the private field
+#else
             if (!_coverRefResolved)
             {
                 _coverRefResolved = true;
@@ -518,6 +525,7 @@ public sealed class RmCustomMeshFollower : MonoBehaviour
             if (_refCover != null)
             {
                 CoverType cover = _refCover(Features);
+#endif
                 if (cover != CoverType.None && (CoverType | cover) == cover)
                     visible = false;
             }
@@ -551,16 +559,18 @@ public sealed class RmCustomMeshFollower : MonoBehaviour
         // 1. Head-shape / morph blendshapes (weights live on the head renderer)
         if (HeadRenderer != null && AnchorBsDeltas.Length > 0)
         {
-            var weights = HeadRenderer.rendererData.blendshapeWeights;
-            if (weights.IsCreated)
+            unsafe
             {
-                int n = Mathf.Min(AnchorBsDeltas.Length, (int)weights.Length);
-                for (int s = 0; s < n; s++)
+                if (KandraMeshBlob.TryGetBlendshapeWeights(HeadRenderer, out float* wPtr, out int wLen))
                 {
-                    float w = weights[(uint)s];
-                    var d = AnchorBsDeltas[s];
-                    if (d == null || Mathf.Abs(w) <= 1e-4f) continue;
-                    for (int a = 0; a < na; a++) _anchorDisp[a] += d[a] * w;
+                    int n = Mathf.Min(AnchorBsDeltas.Length, wLen);
+                    for (int s = 0; s < n; s++)
+                    {
+                        float w = wPtr[s];
+                        var d = AnchorBsDeltas[s];
+                        if (d == null || Mathf.Abs(w) <= 1e-4f) continue;
+                        for (int a = 0; a < na; a++) _anchorDisp[a] += d[a] * w;
+                    }
                 }
             }
         }

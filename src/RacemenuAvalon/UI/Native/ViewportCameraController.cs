@@ -11,10 +11,12 @@ using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
 
+using RacemenuAvalon.Core;
+
 namespace RacemenuAvalon.UI.Native;
 
 /// <summary>
-/// Universal viewport camera controls + ZBrush Active Sculpt Mode navigation:
+/// Universal viewport camera controls + ZBrush Active Sculpt Mode navigation (v1.7.0):
 /// - Standard Mode (all tabs): Scroll Zoom, LMB/RMB Rotate, MMB Pan, R Reset.
 /// - Active Sculpt Mode (Tab on Sculpt tab):
 ///     * LMB: Sculpt only (never rotates!). Shift+LMB: Quick Smooth.
@@ -118,6 +120,7 @@ public sealed class ViewportCameraController
         _sculptRmbMode == SculptRmbMode.ZBrushZoom ||
         _sculptRmbMode == SculptRmbMode.LightRotate;
     public Vector2 BrushResizeAnchorScreen => _brushResizeAnchorScreen;
+    public Quaternion CharacterRotation => _rotatable != null ? _rotatable.transform.rotation : Quaternion.identity;
 
     public void Attach(CharacterCreator creator, VCharacterCreator view, Transform uiRoot)
     {
@@ -196,7 +199,7 @@ public sealed class ViewportCameraController
 
     /// <summary>True when this controller drives the creator camera, so vanilla tab tweens must not move it.</summary>
     public bool OwnsCamera(VHeroRenderer renderer) =>
-        renderer != null && _manualActive && ReferenceEquals(renderer, _vHeroRenderer) &&
+        renderer != null && _manualActive && RuntimeCompat.Same(renderer, _vHeroRenderer) &&
         _creator != null && !_creator.HasBeenDiscarded;
 
     /// <summary>Called right after vanilla VHeroRenderer.SetViewTarget queued its camera tween (before it ever updates).</summary>
@@ -565,14 +568,15 @@ public sealed class ViewportCameraController
             {
                 // Initial Shift press while rotating: snap to nearest 90-deg cardinal view and center _rawYaw on it
                 _snapActive = true;
-                _snappedYaw = Mathf.Round(_rawYaw / 90f) * 90f;
+                _snapYawOffset = ComputeSnapYawOffset();
+                _snappedYaw = SnapYawToView(_rawYaw);
                 _rawYaw = _snappedYaw;
             }
             else if (Mathf.Abs(deltaX) > 0.001f)
             {
                 // Dragging while holding Shift+RMB steps cleanly across 90-deg cardinal views
                 _rawYaw -= deltaX * 0.55f;
-                _snappedYaw = Mathf.Round(_rawYaw / 90f) * 90f;
+                _snappedYaw = SnapYawToView(_rawYaw);
             }
 
             Quaternion targetRot = Quaternion.Euler(0f, _snappedYaw, 0f);
@@ -593,6 +597,32 @@ public sealed class ViewportCameraController
 
             _rotatable.transform.localRotation = Quaternion.Euler(0f, _rawYaw, 0f);
         }
+    }
+
+    // Yaw of the character relative to the camera at local yaw 0. The creator camera looks at the hero from an angle,
+    // so local yaw 0/90/180/270 are NOT the front/side/back views: snap in camera-relative yaw instead.
+    private float _snapYawOffset;
+
+    private float SnapYawToView(float localYaw)
+    {
+        float viewYaw = localYaw + _snapYawOffset;
+        return Mathf.Round(viewYaw / 90f) * 90f - _snapYawOffset;
+    }
+
+    private float ComputeSnapYawOffset()
+    {
+        if (_rotatable == null || _camTransform == null) return 0f;
+        Vector3 facing;
+        if (Plugin.Bones == null || !Plugin.Bones.TryGetFacing(out facing))
+            facing = _rotatable.transform.forward;
+        Vector3 toViewer = -_camTransform.forward;
+        facing.y = 0f;
+        toViewer.y = 0f;
+        if (facing.sqrMagnitude < 1e-6f || toViewer.sqrMagnitude < 1e-6f) return 0f;
+        // +local yaw turns the hero clockwise seen from above, same sign as SignedAngle around +Y
+        float facingVsViewer = Vector3.SignedAngle(toViewer, facing, Vector3.up);
+        float curYaw = NormalizeAngle(_rotatable.transform.localEulerAngles.y);
+        return NormalizeAngle(facingVsViewer - curYaw);
     }
 
     private static float NormalizeAngle(float deg)
@@ -823,8 +853,8 @@ public sealed class ViewportCameraController
         {
             if (_shadowDistBody < 0f)
             {
-                _fShadowSettings ??= AccessTools.Field(typeof(VHeroRenderer), "_shadowSettings");
-                _fMaxShadowDistance ??= AccessTools.Field(typeof(VHeroRenderer), "maxShadowDistance");
+                _fShadowSettings ??= RuntimeCompat.Field(typeof(VHeroRenderer), "_shadowSettings");
+                _fMaxShadowDistance ??= RuntimeCompat.Field(typeof(VHeroRenderer), "maxShadowDistance");
                 object msd = _fMaxShadowDistance?.GetValue(_vHeroRenderer);
                 if (msd == null) return;
                 _mMaxShadowGet ??= AccessTools.Method(msd.GetType(), "Get", new[] { typeof(HeroRenderer.Target) });
@@ -875,10 +905,10 @@ public sealed class ViewportCameraController
         _vHeroRenderer = hr.View<VHeroRenderer>();
         if (_vHeroRenderer == null) return false;
 
-        _fCameraTransform ??= AccessTools.Field(typeof(VHeroRenderer), "cameraTransform");
-        _fViewTargets ??= AccessTools.Field(typeof(VHeroRenderer), "viewTargets");
-        _fRotatable ??= AccessTools.Field(typeof(VHeroRenderer), "_rotatable");
-        _fCameraSequence ??= AccessTools.Field(typeof(VHeroRenderer), "_cameraSequence");
+        _fCameraTransform ??= RuntimeCompat.Field(typeof(VHeroRenderer), "cameraTransform");
+        _fViewTargets ??= RuntimeCompat.Field(typeof(VHeroRenderer), "viewTargets");
+        _fRotatable ??= RuntimeCompat.Field(typeof(VHeroRenderer), "_rotatable");
+        _fCameraSequence ??= RuntimeCompat.Field(typeof(VHeroRenderer), "_cameraSequence");
 
         _camTransform = _fCameraTransform?.GetValue(_vHeroRenderer) as Transform;
         _rotatable = _fRotatable?.GetValue(_vHeroRenderer) as RotatableObject;

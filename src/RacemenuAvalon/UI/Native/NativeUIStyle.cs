@@ -39,7 +39,7 @@ public static class NativeUIStyle
 
     public static RectTransform CreateRect(string name, Transform parent)
     {
-        var go = new GameObject(name, typeof(RectTransform));
+        var go = RuntimeCompat.NewGameObject(name, typeof(RectTransform));
         go.transform.SetParent(parent, false);
         return go.GetComponent<RectTransform>();
     }
@@ -73,7 +73,7 @@ public static class NativeUIStyle
         rt.anchorMax = aMax;
         rt.sizeDelta = size;
         rt.anchoredPosition = pos;
-        // ignoreLayout so parent LayoutGroups never lay out decorative border edges
+        // ignoreLayout so parent LayoutGroups never lay out decorative border edges.
         var le = rt.gameObject.AddComponent<LayoutElement>();
         le.ignoreLayout = true;
         var img = rt.gameObject.AddComponent<Image>();
@@ -380,7 +380,7 @@ public static class NativeUIStyle
     {
         NativeIcons.EnsureBuilt();
 
-        // Auto-widen symmetric bounds if stored value exceeds the current range
+        // Q9: Auto-widen symmetric bounds if stored value exceeds the current range
         if (initial < min) min = Mathf.Floor(initial * 2f) * 0.5f;
         if (initial > max) max = Mathf.Ceil(initial * 2f) * 0.5f;
 
@@ -463,7 +463,7 @@ public static class NativeUIStyle
         slider.direction = Slider.Direction.LeftToRight;
 
         // Full-height invisible raycast hit area so clicking anywhere along the slider strip grabs it effortlessly
-        var hitGo = new GameObject("HitArea", typeof(RectTransform), typeof(Image));
+        var hitGo = RuntimeCompat.NewGameObject("HitArea", typeof(RectTransform), typeof(Image));
         hitGo.transform.SetParent(sliderRt, false);
         var hitImg = hitGo.GetComponent<Image>();
         hitImg.color = new Color(0f, 0f, 0f, 0f);
@@ -497,7 +497,7 @@ public static class NativeUIStyle
             tick.raycastTarget = false;
         }
 
-        // Fill (bipolar sliders fill cleanly from the center zero tick)
+        // Fill (Q9: bipolar sliders fill cleanly from the center zero tick!)
         bool isBipolar = min < -0.001f && max > 0.001f;
         var fillArea = CreateRect("FillArea", sliderRt);
         fillArea.anchorMin = new Vector2(0f, 0.5f);
@@ -533,7 +533,7 @@ public static class NativeUIStyle
         handleArea.sizeDelta = new Vector2(-10f, 26f);
         handleArea.anchoredPosition = Vector2.zero;
 
-        var handleGo = new GameObject("Handle", typeof(RectTransform), typeof(Image));
+        var handleGo = RuntimeCompat.NewGameObject("Handle", typeof(RectTransform), typeof(Image));
         handleGo.transform.SetParent(handleArea, false);
         var handleHitImg = handleGo.GetComponent<Image>();
         handleHitImg.color = new Color(0f, 0f, 0f, 0f);
@@ -541,7 +541,7 @@ public static class NativeUIStyle
         var handleRt = handleGo.GetComponent<RectTransform>();
         handleRt.sizeDelta = new Vector2(26f, 0f);
 
-        var handleVisGo = new GameObject("HandleVisual", typeof(RectTransform), typeof(Image));
+        var handleVisGo = RuntimeCompat.NewGameObject("HandleVisual", typeof(RectTransform), typeof(Image));
         handleVisGo.transform.SetParent(handleRt, false);
         var handleImg = handleVisGo.GetComponent<Image>();
         handleImg.sprite = NativeIcons.Diamond;
@@ -813,7 +813,7 @@ public static class NativeUIStyle
         {
             sbHandle.sprite = HarvestedScrollbarSprite;
             if (HarvestedScrollbarSprite.border != Vector4.zero)
-                sbHandle.type = Image.Type.Sliced;
+                sbHandle.type = Image.Type.Sliced; // Q10
         }
         StretchFill(sbHandle.rectTransform);
 
@@ -827,7 +827,7 @@ public static class NativeUIStyle
         return content;
     }
 
-    /// <summary>Always assign targetGraphic so runtime-added Unity Buttons show hover/press tint.</summary>
+    /// <summary>Always assigns targetGraphic so runtime-added Unity Buttons show hover/press tint.</summary>
     public static void ConfigureHoverColors(Button btn)
     {
         btn.targetGraphic ??= btn.GetComponent<Graphic>();
@@ -856,7 +856,7 @@ public static class NativeUIStyle
             if (le.ignoreLayout) continue;
             if (le.flexibleHeight == 0f && le.preferredHeight > 0f)
             {
-                var rt = le.transform as RectTransform;
+                var rt = RuntimeCompat.As<RectTransform>(le.transform);
                 if (rt != null && rt.rect.height > le.preferredHeight + 2.5f)
                 {
                     Plugin.Log.LogWarning($"[LayoutAssert] Row '{le.gameObject.name}' stretched to {rt.rect.height:F1}px (preferred {le.preferredHeight:F1}px)");
@@ -880,6 +880,9 @@ public static class NativeUIStyle
 /// <summary>Fills a tile's thumbnail once the registry has generated it (budgeted to one build per frame).</summary>
 public sealed class LazyAssetThumb : MonoBehaviour
 {
+#if IL2CPP
+    public LazyAssetThumb(System.IntPtr ptr) : base(ptr) { }
+#endif
     public Engines.AssetEntry Entry;
     public RawImage Raw;
     public TextMeshProUGUI Mono;

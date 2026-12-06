@@ -1,6 +1,6 @@
 # Improved Character Creation
 
-Full-featured character creation and customization overhaul for **Tainted Grail: The Fall of Avalon** (Mono branch + BepInEx 5), inspired by Skyrim's RaceMenu.
+Full-featured character creation and customization overhaul for **Tainted Grail: The Fall of Avalon** (supports both **Mono / BepInEx 5** and **IL2CPP / BepInEx 6**), inspired by Skyrim's RaceMenu.
 
 > **Note:** The plugin DLL and folders currently keep their technical name (`RacemenuAvalon.dll` and `BepInEx/plugins/RacemenuAvalon/`).
 
@@ -48,21 +48,31 @@ Full-featured character creation and customization overhaul for **Tainted Grail:
 
 ## Installation
 
-1. Install **BepInEx 5** for Tainted Grail: The Fall of Avalon (Mono branch).
-2. Extract the release archive into your game root directory so `RacemenuAvalon.dll` is located at `<GameDir>/BepInEx/plugins/RacemenuAvalon/RacemenuAvalon.dll`.
+1. Install **BepInEx 5** (for the Mono branch) or **BepInEx 6 IL2CPP** (for the IL2CPP branch) into Tainted Grail: The Fall of Avalon.
+2. Extract the matching release archive into your game root directory so `RacemenuAvalon.dll` is located at `<GameDir>/BepInEx/plugins/RacemenuAvalon/RacemenuAvalon.dll`.
 3. Launch the game and open Character Creator or press **F8** in-game.
 
 ## Building from Source
 
-Requires the **.NET SDK** (targeting `netstandard2.1`) and an installation of Tainted Grail: The Fall of Avalon with BepInEx 5 installed.
+Requires the **.NET SDK** and an installation of Tainted Grail: The Fall of Avalon with BepInEx installed.
+
+**Mono (BepInEx 5, `netstandard2.1`):**
 
 ```cmd
 set GAME_DIR=C:\Path\To\Tainted Grail The Fall of Avalon
 build.cmd
 ```
 
+**IL2CPP (BepInEx 6 IL2CPP, `net6.0` — launch the game once first so `BepInEx\interop` is generated):**
+
+```cmd
+set GAME_DIR=C:\Path\To\Tainted Grail The Fall of Avalon
+build-il2cpp.cmd
+```
+
 Or build directly with `dotnet`:
 
 ```cmd
 dotnet build src/RacemenuAvalon/RacemenuAvalon.csproj -c Release -p:GameDir="C:\Path\To\Tainted Grail The Fall of Avalon"
+dotnet build src/RacemenuAvalon.IL2CPP/RacemenuAvalon.IL2CPP.csproj -c Release -p:GameDir="C:\Path\To\Tainted Grail The Fall of Avalon"
 ```

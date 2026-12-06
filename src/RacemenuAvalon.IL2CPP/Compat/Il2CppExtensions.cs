@@ -1,0 +1,149 @@
+// IL2CPP build only. Extension methods that let the shared code keep its Mono-style calls.
+//
+// C# only looks at extension methods when no instance method accepts the arguments. The interop instance methods take
+// Il2Cpp types (UnityAction, Il2CppSystem.Action, Il2CppSystem.Collections.Generic.List, ...), so a call with a lambda
+// or a System.Collections.Generic.List falls through to these overloads, which convert and forward. They live in the
+// RacemenuAvalon namespace, so every file of the mod sees them without a using directive.
+
+extern alias il2cppunitask;
+
+using System;
+using System.Collections.Generic;
+using Awaken.TG.Main.Character.Features;
+using Awaken.TG.Main.Heroes;
+using Awaken.TG.Main.UI.HeroRendering;
+using Awaken.TG.Main.Utility.UI;
+using Cysharp.Threading.Tasks;
+using Il2CppInterop.Runtime;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using UnityEngine;
+using UnityEngine.Events;
+using UnityEngine.EventSystems;
+using Il2CppUniTask = il2cppunitask::Cysharp.Threading.Tasks.UniTask;
+using Il2CppUniTaskStatus = il2cppunitask::Cysharp.Threading.Tasks.UniTaskStatus;
+
+namespace RacemenuAvalon;
+
+public static class Il2CppExtensions
+{
+    // ---------------------------------------------------------------- UnityEvent listeners (lambdas / method groups)
+
+    public static void AddListener(this UnityEvent ev, Action call)
+        => ev.AddListener(DelegateSupport.ConvertDelegate<UnityAction>(call));
+
+    public static void AddListener<T>(this UnityEvent<T> ev, Action<T> call)
+        => ev.AddListener(DelegateSupport.ConvertDelegate<UnityAction<T>>(call));
+
+    // ---------------------------------------------------------------- Game API taking Il2CppSystem delegates
+
+    public static void InitializeButton(this ButtonConfig cfg, Action buttonAction, string buttonName = "", bool nonInteractive = false)
+        => cfg.InitializeButton(buttonAction == null ? null : DelegateSupport.ConvertDelegate<Il2CppSystem.Action>(buttonAction), buttonName, nonInteractive);
+
+    // ---------------------------------------------------------------- Collections
+
+    public static void RaycastAll(this EventSystem es, PointerEventData eventData, List<RaycastResult> results)
+    {
+        var il2 = new Il2CppSystem.Collections.Generic.List<RaycastResult>();
+        es.RaycastAll(eventData, il2);
+        results.Clear();
+        for (int i = 0; i < il2.Count; i++) results.Add(il2[i]);
+    }
+
+    public static T FirstOrDefault<T>(this Il2CppSystem.Collections.Generic.IEnumerable<T> source)
+    {
+        if (source == null) return default;
+        var e = source.GetEnumerator();
+        if (e == null) return default;
+        var plain = e.Cast<Il2CppSystem.Collections.IEnumerator>();
+        return plain.MoveNext() ? e.Current : default;
+    }
+
+    // ---------------------------------------------------------------- Mesh (List overloads -> arrays)
+
+    // Vector2/Vector3 here are the mod's managed copies (Compat/ManagedMath.cs): copied into native arrays in one block.
+    public static void SetVertices(this Mesh mesh, List<Vector3> v) => mesh.vertices = ToNative(v.ToArray());
+    public static void SetNormals(this Mesh mesh, List<Vector3> n) => mesh.normals = ToNative(n.ToArray());
+    public static void SetUVs(this Mesh mesh, int channel, List<Vector2> uvs) => mesh.SetUVs(channel, ToNative(uvs.ToArray()));
+    public static void SetVertices(this Mesh mesh, Vector3[] v) => mesh.vertices = ToNative(v);
+    public static void SetNormals(this Mesh mesh, Vector3[] n) => mesh.normals = ToNative(n);
+    public static void SetUVs(this Mesh mesh, int channel, Vector2[] uvs) => mesh.SetUVs(channel, ToNative(uvs));
+
+    public static Il2CppStructArray<UnityEngine.Vector3> ToNative(Vector3[] src)
+    {
+        var dst = new Il2CppStructArray<UnityEngine.Vector3>(src.Length);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<Vector3, UnityEngine.Vector3>(src).CopyTo(dst.AsSpan());
+        return dst;
+    }
+    public static Il2CppStructArray<UnityEngine.Vector2> ToNative(Vector2[] src)
+    {
+        var dst = new Il2CppStructArray<UnityEngine.Vector2>(src.Length);
+        System.Runtime.InteropServices.MemoryMarshal.Cast<Vector2, UnityEngine.Vector2>(src).CopyTo(dst.AsSpan());
+        return dst;
+    }
+    public static void SetTriangles(this Mesh mesh, List<int> tris, int submesh) => mesh.SetTriangles((Il2CppStructArray<int>)tris.ToArray(), submesh);
+
+    // ---------------------------------------------------------------- Game interface extensions (interop types don't implement interfaces)
+
+    public static BodyFeatures BodyFeatures(this Hero hero) => hero?.Element<BodyFeatures>();
+    public static BodyFeatures BodyFeatures(this HeroRendererBase renderer) => renderer?.Element<BodyFeatures>();
+
+    // ---------------------------------------------------------------- BodyFeatures.ChangeMutableFeatureAsync (generic method not generated by the interop)
+
+    /// <summary>Exact port of the game's BodyFeatures.ChangeMutableFeatureAsync (missing from the interop assemblies).</summary>
+    public static async UniTask<T> ChangeMutableFeatureAsync<T>(this BodyFeatures features, T mutableFeature, T feature) where T : BodyFeature
+    {
+        if (Equals(mutableFeature, feature)) return mutableFeature;
+        T previousToRelease = null;
+        if (features.IsShown) previousToRelease = mutableFeature;
+        if (feature != null)
+        {
+            mutableFeature = feature;
+            feature.Init(features);
+            if (features.IsShown) await feature.Spawn().AsShim();
+        }
+        else
+        {
+            mutableFeature = null;
+        }
+        previousToRelease?.Release(true);
+        return mutableFeature;
+    }
+
+    // ---------------------------------------------------------------- Awaiting the game's own (interop) UniTasks
+
+    /// <summary>Awaitable view of a game UniTask: polled once per frame on the main thread.</summary>
+    public static UniTask AsShim(this Il2CppUniTask task)
+    {
+        var promise = new ShimPromise();
+        if (task == null)
+        {
+            promise.TrySetResult();
+            return new UniTask(promise);
+        }
+
+        bool Check()
+        {
+            if (task.Status == Il2CppUniTaskStatus.Pending) return false;
+            try
+            {
+                task.GetAwaiter().GetResult(); // surfaces the game's exception and returns pooled sources
+                promise.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                promise.TrySetException(ex);
+            }
+            return true;
+        }
+
+        try
+        {
+            if (!Check()) UniTaskShim.AddPoll(Check);
+        }
+        catch (Exception ex)
+        {
+            promise.TrySetException(ex);
+        }
+        return new UniTask(promise);
+    }
+}

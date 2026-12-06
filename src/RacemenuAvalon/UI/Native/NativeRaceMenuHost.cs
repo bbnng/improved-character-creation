@@ -29,7 +29,7 @@ public enum CustomCreatorTab
 /// <summary>
 /// Unified 7-tab integration into Fall of Avalon's native VCharacterCreator:
 /// - Attached in CharacterCreator.OnFullyInitialized (after View, Tabs, and Body tab are live), reading hosts from view directly.
-/// - Clones directly into templateBtn.transform.parent (before Name), hooks ARButton.OnClick on every vanilla tab, restores selection by type.
+/// - Clones custom tabs into templateBtn.transform.parent (before Name), hooks ARButton.OnClick on every vanilla tab, restores selection by type.
 /// - Never mutates vanilla's shared ContentHost; picks shallowest tab-level ScrollRect or creates RM_TabScroll inside tabView; sets explicit width on RM_TabExtension.
 /// - Splits OnVanillaTabSpawned vs RefreshVanillaExtension, saves scroll before tab swap, uses Canvas-mode-safe InverseTransformPoint, harvests clean body font from VCCPartHost.
 /// </summary>
@@ -51,13 +51,13 @@ public sealed class NativeRaceMenuHost
     private readonly MiddleMouseAutoScroll _menuAutoScroll = new MiddleMouseAutoScroll();
     public RectTransform LeftColumnAnchor => _customContentHost != null && _customContentHost.gameObject.activeInHierarchy
         ? _customContentHost
-        : (_creatorView != null ? _creatorView.ContentHost as RectTransform : null);
+        : (_creatorView != null ? RuntimeCompat.As<RectTransform>(_creatorView.ContentHost) : null);
 
     private VCharacterCreator _creatorView;
     private CharacterCreator _creatorModel;
-    private CharacterCreator _suppressedCreator; // B2: never re-attach to a closing or failed CharacterCreator!
-    private bool _waitingForPreviewBody;         // B5: refresh initial Body extension once HeroRenderer finishes loading preview body
-    private bool _pendingVanillaSnapshotRefresh; // B3: re-snapshot vanilla morph defaults once async RefreshPreset completes
+    private CharacterCreator _suppressedCreator; // never re-attach to a closing or failed CharacterCreator
+    private bool _waitingForPreviewBody;         // refresh initial Body extension once HeroRenderer finishes loading preview body
+    private bool _pendingVanillaSnapshotRefresh; // re-snapshot vanilla morph defaults once async RefreshPreset completes
     private float _quickMorphReapplyTimer;
     private float _nextCreatorPollTime;
     private float _nextUndoTickTime;
@@ -90,6 +90,7 @@ public sealed class NativeRaceMenuHost
     private BrushRingGraphic _brushSymRingImg;
     private Vector3 _brushRingNormal, _brushSymRingNormal;
     private bool _brushRingNormalValid, _brushSymRingNormalValid;
+    private float _brushSymRingAlpha = 1f, _brushSymDotAlpha = 1f;
     private RectTransform _brushSymDotRt;
     private Image _brushSymDotImg;
     private GameObject _sculptModeBannerGo;
@@ -155,7 +156,7 @@ public sealed class NativeRaceMenuHost
     public void AttachTo(CharacterCreator creator)
     {
         if (creator == null || creator.HasBeenDiscarded) return;
-        if (ReferenceEquals(creator, _suppressedCreator)) return; // B2
+        if (RuntimeCompat.Same(creator, _suppressedCreator)) return;
         var view = creator.View<VCharacterCreator>();
         if (view == null) return;
         if (_creatorView == view && _overlayRoot != null) return;
@@ -167,13 +168,13 @@ public sealed class NativeRaceMenuHost
             _creatorModel = creator;
             _creatorView = view;
             _parentCanvas = view.GetComponentInParent<Canvas>();
-            _waitingForPreviewBody = true; // B5: will rebuild once HeroRenderer finishes loading preview body
+            _waitingForPreviewBody = true; // will rebuild once HeroRenderer finishes loading preview body
             _appHasFocus = Application.isFocused;
             NativeIcons.EnsureBuilt();
 
             // Fresh New Game CharacterCreator (_onlyCharacterPanel == false): ALWAYS start with a clean vanilla slate!
             // (F8 showracemenu sets _onlyCharacterPanel == true and keeps the current Hero's RaceMenu customizations.)
-            _fOnlyCharacterPanel ??= AccessTools.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
+            _fOnlyCharacterPanel ??= RuntimeCompat.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
             bool isMidGameShowRaceMenu = _fOnlyCharacterPanel?.GetValue(creator) is bool onlyPanel && onlyPanel;
             if (!isMidGameShowRaceMenu)
             {
@@ -210,7 +211,7 @@ public sealed class NativeRaceMenuHost
             _activeSculptMode = false;
             _customContentHost.gameObject.SetActive(false);
 
-            // The first tab (Body) already spawned during CharacterCreator.OnFullyInitialized -> inject it now
+            // The first tab (Body) already spawned during CharacterCreator.OnFullyInitialized -> inject it now.
             var initialTab = _creatorView.ContentHost != null
                 ? _creatorView.ContentHost.GetComponentInChildren<VCharacterCreatorTab>(true)
                 : null;
@@ -251,7 +252,7 @@ public sealed class NativeRaceMenuHost
 
         foreach (var arBtn in _hookedVanillaButtons)
         {
-            if (arBtn != null) arBtn.OnClick -= ExitCustomTab;
+            if (arBtn != null) RuntimeCompat.RemoveOnClick(arBtn, ExitCustomTab);
         }
         _hookedVanillaButtons.Clear();
 
@@ -308,7 +309,7 @@ public sealed class NativeRaceMenuHost
 
     private void HarvestVanillaAssets(VCharacterCreator view)
     {
-        // P4: Prefer harvesting clean body font/material from a VCCPartHost label; fallback to title
+        // Prefer harvesting clean body font/material from a VCCPartHost label; fallback to title
         TextMeshProUGUI bodySample = null;
         if (view.ContentHost != null)
         {
@@ -324,7 +325,7 @@ public sealed class NativeRaceMenuHost
         }
         else
         {
-            _fTitle ??= AccessTools.Field(typeof(VCharacterCreator), "title");
+            _fTitle ??= RuntimeCompat.Field(typeof(VCharacterCreator), "title");
             var titleTmp = _fTitle?.GetValue(view) as TextMeshProUGUI;
             if (titleTmp != null && titleTmp.font != null)
             {
@@ -375,12 +376,12 @@ public sealed class NativeRaceMenuHost
     private void SyncCustomHostToContentHost()
     {
         if (_customContentHost == null || _creatorView == null) return;
-        var nativeHost = _creatorView.ContentHost as RectTransform;
-        var parentRt = _customContentHost.parent as RectTransform;
+        var nativeHost = RuntimeCompat.As<RectTransform>(_creatorView.ContentHost);
+        var parentRt = RuntimeCompat.As<RectTransform>(_customContentHost.parent);
         if (nativeHost != null && parentRt != null)
         {
             Vector3[] corners = new Vector3[4];
-            nativeHost.GetWorldCorners(corners);
+            RuntimeCompat.GetWorldCorners(nativeHost, corners);
             Vector3 bl = parentRt.InverseTransformPoint(corners[0]);
             Vector3 tr = parentRt.InverseTransformPoint(corners[2]);
             if (tr.x - bl.x > 80f && tr.y - bl.y > 80f)
@@ -414,7 +415,7 @@ public sealed class NativeRaceMenuHost
 
         _vanillaButtonsParent = vanillaBtns[0].transform.parent;
 
-        // Hook Awaken's ARButton.OnClick on every vanilla tab button so returning even to the same tab exits Sculpt/Presets
+        // Hook Awaken's ARButton.OnClick on every vanilla tab button so returning even to the same tab exits Sculpt/Presets.
         int nameIndex = _vanillaButtonsParent.childCount - 1;
         for (int i = 0; i < vanillaBtns.Length; i++)
         {
@@ -425,7 +426,7 @@ public sealed class NativeRaceMenuHost
             var arBtn = vb.GetComponentInChildren<ARButton>(true);
             if (arBtn != null)
             {
-                arBtn.OnClick += ExitCustomTab;
+                RuntimeCompat.AddOnClick(arBtn, ExitCustomTab);
                 _hookedVanillaButtons.Add(arBtn);
             }
         }
@@ -446,17 +447,17 @@ public sealed class NativeRaceMenuHost
         // Fallback: if parent has no LayoutGroup, compute pitch from first two buttons and position manually
         if (!hasLayoutGroup && vanillaBtns.Length >= 2)
         {
-            var rt0 = vanillaBtns[0].transform as RectTransform;
-            var rt1 = vanillaBtns[1].transform as RectTransform;
+            var rt0 = RuntimeCompat.As<RectTransform>(vanillaBtns[0].transform);
+            var rt1 = RuntimeCompat.As<RectTransform>(vanillaBtns[1].transform);
             if (rt0 != null && rt1 != null)
             {
                 Vector2 step = rt1.anchoredPosition - rt0.anchoredPosition;
-                var lastVanillaRt = vanillaBtns[vanillaBtns.Length - 1].transform as RectTransform;
+                var lastVanillaRt = RuntimeCompat.As<RectTransform>(vanillaBtns[vanillaBtns.Length - 1].transform);
                 if (lastVanillaRt != null)
                 {
                     Vector2 basePos = lastVanillaRt.anchoredPosition;
-                    ((RectTransform)_sculptTabBtnGo.transform).anchoredPosition = basePos;
-                    ((RectTransform)_presetsTabBtnGo.transform).anchoredPosition = basePos + step;
+                    RuntimeCompat.As<RectTransform>(_sculptTabBtnGo.transform).anchoredPosition = basePos;
+                    RuntimeCompat.As<RectTransform>(_presetsTabBtnGo.transform).anchoredPosition = basePos + step;
                     lastVanillaRt.anchoredPosition = basePos + step * 2f;
                 }
             }
@@ -485,8 +486,8 @@ public sealed class NativeRaceMenuHost
         var clone = UnityEngine.Object.Instantiate(template.gameObject, parent, false);
         clone.name = name;
 
-        _fSelection ??= AccessTools.Field(typeof(VCCharacterCreatorTabButton), "selection");
-        _fButtonConfig ??= AccessTools.Field(typeof(VCCharacterCreatorTabButton), "buttonConfig");
+        _fSelection ??= RuntimeCompat.Field(typeof(VCCharacterCreatorTabButton), "selection");
+        _fButtonConfig ??= RuntimeCompat.Field(typeof(VCCharacterCreatorTabButton), "buttonConfig");
 
         ButtonConfig btnCfg = null;
         var origComp = clone.GetComponent<VCCharacterCreatorTabButton>();
@@ -543,8 +544,8 @@ public sealed class NativeRaceMenuHost
         var protectedGraphics = new HashSet<Graphic>();
         if (btnCfg != null)
         {
-            var bgField = AccessTools.Field(typeof(ButtonConfig), "background");
-            var hdField = AccessTools.Field(typeof(ButtonConfig), "hoverDecor");
+            var bgField = RuntimeCompat.Field(typeof(ButtonConfig), "background");
+            var hdField = RuntimeCompat.Field(typeof(ButtonConfig), "hoverDecor");
             if (bgField?.GetValue(btnCfg) is Graphic bgG) protectedGraphics.Add(bgG);
             if (hdField?.GetValue(btnCfg) is Graphic hdG) protectedGraphics.Add(hdG);
         }
@@ -618,7 +619,7 @@ public sealed class NativeRaceMenuHost
             }
             else
             {
-                arBtn.OnClick += () => onClick?.Invoke();
+                RuntimeCompat.AddOnClick(arBtn, () => onClick?.Invoke());
             }
         }
         else
@@ -636,7 +637,7 @@ public sealed class NativeRaceMenuHost
     {
         ColorPopover.Close();
 
-        // Save old custom tab scroll position before mutating ActiveCustomTab
+        // Save old custom tab scroll position before mutating ActiveCustomTab.
         if (ActiveCustomTab != CustomCreatorTab.None)
             SaveScrollPos("custom_" + ActiveCustomTab, _customScrollRect);
 
@@ -694,7 +695,7 @@ public sealed class NativeRaceMenuHost
         // Restore active vanilla tab button's selection highlight by matching CurrentType
         SetVanillaTabSelections(active: true);
 
-        // Refresh active vanilla tab extension so any preset loaded while on Presets tab is immediately reflected
+        // Refresh active vanilla tab extension so any preset loaded while on Presets tab is immediately reflected.
         if (_activeVanillaTab != null)
             RefreshVanillaExtension(_activeVanillaTab);
     }
@@ -741,7 +742,7 @@ public sealed class NativeRaceMenuHost
         ExitCustomTab();
 
         HarvestScrollbarSprite(tabView);
-        // P4: Harvest crisp body text font from VCCPartHost if not already harvested from one
+        // Harvest crisp body text font from VCCPartHost if not already harvested from one
         var partHost = tabView.GetComponentInChildren<VCCPartHost>(true);
         if (partHost != null)
         {
@@ -758,7 +759,7 @@ public sealed class NativeRaceMenuHost
         Plugin.Bones.RefreshRig(Plugin.Target, force: false);
         Plugin.Assets.EnsureVanillaHarvested();
 
-        // Smoothly reframe universal camera to match the newly opened vanilla tab
+        // Smoothly reframe universal camera to match the newly opened vanilla tab.
         ViewportCam.OnVanillaTabFramed(tabView.ViewTarget);
 
         RefreshVanillaExtension(tabView);
@@ -780,9 +781,9 @@ public sealed class NativeRaceMenuHost
 
         var extRt = NativeUIStyle.CreateRect("RM_TabExtension", targetContainer);
 
-        // Explicitly set preferredWidth & flexibleWidth so even VLGs with childControlWidth=false never squash it to 100px
+        // Explicitly set preferredWidth & flexibleWidth so even VLGs with childControlWidth=false never squash it to 100px.
         float containerWidth = 520f;
-        if (targetContainer is RectTransform tcRt && tcRt.rect.width > 120f)
+        if (RuntimeCompat.As<RectTransform>(targetContainer) is { } tcRt && tcRt.rect.width > 120f)
             containerWidth = tcRt.rect.width - 12f;
         extRt.sizeDelta = new Vector2(containerWidth, 0f);
         var extLe = extRt.gameObject.AddComponent<LayoutElement>();
@@ -801,22 +802,22 @@ public sealed class NativeRaceMenuHost
         var extCsf = extRt.gameObject.AddComponent<ContentSizeFitter>();
         extCsf.verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
-        if (tabView is VCharacterCreatorBody bodyView)
+        if (RuntimeCompat.As<VCharacterCreatorBody>(tabView) is { } bodyView)
         {
             ReplaceVanillaBodyColorHost(bodyView);
             _panels.BuildBodyExtension(extRt, Plugin.Target, this, tabView);
         }
-        else if (tabView is VCharacterCreatorFace faceView)
+        else if (RuntimeCompat.As<VCharacterCreatorFace>(tabView) is { } faceView)
         {
             ReplaceVanillaEyeColorHost(faceView);
             _panels.BuildFaceExtension(extRt, Plugin.Target, this, tabView);
         }
-        else if (tabView is VCharacterCreatorHair hairView)
+        else if (RuntimeCompat.As<VCharacterCreatorHair>(tabView) is { } hairView)
         {
             ReplaceVanillaHairColorHosts(hairView);
             _panels.BuildHairExtension(extRt, Plugin.Target, this, tabView);
         }
-        else if (tabView is VCharacterCreatorTattoo tattooView)
+        else if (RuntimeCompat.As<VCharacterCreatorTattoo>(tabView) is { } tattooView)
         {
             ReplaceVanillaTattooColorHosts(tattooView);
             _panels.BuildTattoosExtension(extRt, Plugin.Target, this, tabView);
@@ -829,7 +830,7 @@ public sealed class NativeRaceMenuHost
             Canvas.ForceUpdateCanvases();
             if (hadExisting)
             {
-                float vpH = tabScroll.viewport != null ? tabScroll.viewport.rect.height : ((RectTransform)tabScroll.transform).rect.height;
+                float vpH = tabScroll.viewport != null ? tabScroll.viewport.rect.height : RuntimeCompat.As<RectTransform>(tabScroll.transform).rect.height;
                 float maxY = Mathf.Max(0f, tabScroll.content.rect.height - vpH);
                 var pos = tabScroll.content.anchoredPosition;
                 pos.y = Mathf.Clamp(savedContentY, 0f, maxY);
@@ -860,7 +861,7 @@ public sealed class NativeRaceMenuHost
         repRt.SetSiblingIndex(partHost.transform.GetSiblingIndex() + 1);
 
         float w = 520f;
-        if (parent is RectTransform prt && prt.rect.width > 120f) w = prt.rect.width - 12f;
+        if (RuntimeCompat.As<RectTransform>(parent) is { } prt && prt.rect.width > 120f) w = prt.rect.width - 12f;
         repRt.sizeDelta = new Vector2(w, 0f);
         var le = repRt.gameObject.AddComponent<LayoutElement>();
         le.minWidth = Mathf.Min(w, 360f);
@@ -887,14 +888,14 @@ public sealed class NativeRaceMenuHost
     {
         try
         {
-            _fBodySkinColor ??= AccessTools.Field(typeof(VCharacterCreatorBody), "skinColor");
+            _fBodySkinColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorBody), "skinColor");
             var skinHost = _fBodySkinColor?.GetValue(bodyView) as VCCPartHost;
             ReplacePartHostInline(skinHost, "RM_SkinColorReplacement",
                 repRt => _panels.BuildInlineSkinColorControl(repRt, Plugin.Target, this, bodyView));
         }
         catch (Exception ex)
         {
-            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaBodyColorHost failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaBodyColorHost failed: {ex}");
         }
     }
 
@@ -902,14 +903,14 @@ public sealed class NativeRaceMenuHost
     {
         try
         {
-            _fFaceEyesColor ??= AccessTools.Field(typeof(VCharacterCreatorFace), "eyesColor");
+            _fFaceEyesColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorFace), "eyesColor");
             var eyeHost = _fFaceEyesColor?.GetValue(faceView) as VCCPartHost;
             ReplacePartHostInline(eyeHost, "RM_EyeColorReplacement",
                 repRt => _panels.BuildInlineEyeColorControl(repRt, Plugin.Target, this, faceView));
         }
         catch (Exception ex)
         {
-            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaEyeColorHost failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaEyeColorHost failed: {ex}");
         }
     }
 
@@ -917,8 +918,8 @@ public sealed class NativeRaceMenuHost
     {
         try
         {
-            _fHairColor ??= AccessTools.Field(typeof(VCharacterCreatorHair), "hairColor");
-            _fBeardColor ??= AccessTools.Field(typeof(VCharacterCreatorHair), "beardColor");
+            _fHairColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorHair), "hairColor");
+            _fBeardColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorHair), "beardColor");
 
             var hairHost = _fHairColor?.GetValue(hairView) as VCCPartHost;
             ReplacePartHostInline(hairHost, "RM_HairColorReplacement",
@@ -932,7 +933,7 @@ public sealed class NativeRaceMenuHost
         }
         catch (Exception ex)
         {
-            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaHairColorHosts failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaHairColorHosts failed: {ex}");
         }
     }
 
@@ -940,8 +941,8 @@ public sealed class NativeRaceMenuHost
     {
         try
         {
-            _fFaceTattooColor ??= AccessTools.Field(typeof(VCharacterCreatorTattoo), "faceTattooColor");
-            _fBodyTattooColor ??= AccessTools.Field(typeof(VCharacterCreatorTattoo), "bodyTattooColor");
+            _fFaceTattooColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorTattoo), "faceTattooColor");
+            _fBodyTattooColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorTattoo), "bodyTattooColor");
 
             var faceTatHost = _fFaceTattooColor?.GetValue(tattooView) as VCCPartHost;
             ReplacePartHostInline(faceTatHost, "RM_FaceTattooColorReplacement",
@@ -953,7 +954,7 @@ public sealed class NativeRaceMenuHost
         }
         catch (Exception ex)
         {
-            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaTattooColorHosts failed: {ex.Message}");
+            Plugin.Log.LogWarning($"[NativeUI] ReplaceVanillaTattooColorHosts failed: {ex}");
         }
     }
 
@@ -995,7 +996,7 @@ public sealed class NativeRaceMenuHost
         }
 
         // 3. No native vertical ScrollRect (e.g. VCharacterCreatorBody):
-        var tabRt = tabView.transform as RectTransform;
+        var tabRt = RuntimeCompat.As<RectTransform>(tabView.transform);
         Canvas.ForceUpdateCanvases();
 
         var existingVlg = tabView.GetComponent<VerticalLayoutGroup>();
@@ -1010,11 +1011,11 @@ public sealed class NativeRaceMenuHost
         {
             var ch = tabView.transform.GetChild(i);
             if (ch.name == "RM_TabScroll") continue;
-            if (ch is RectTransform cr)
+            if (RuntimeCompat.As<RectTransform>(ch) is { } cr)
                 childDiag.Append($"{ch.name}[{cr.rect.width:F0}x{cr.rect.height:F0},a={cr.anchorMin.y:F1}..{cr.anchorMax.y:F1},act={ch.gameObject.activeSelf}] ");
 
             // Skip pure full-height decorative background panels (no VCCPartHost, Selectable, or text)
-            if (ch is RectTransform bgRt && bgRt.anchorMin.y <= 0.01f && bgRt.anchorMax.y >= 0.99f &&
+            if (RuntimeCompat.As<RectTransform>(ch) is { } bgRt && bgRt.anchorMin.y <= 0.01f && bgRt.anchorMax.y >= 0.99f &&
                 ch.GetComponentInChildren<VCCPartHost>(true) == null &&
                 ch.GetComponentInChildren<Selectable>(true) == null &&
                 ch.GetComponentInChildren<TextMeshProUGUI>(true) == null)
@@ -1065,7 +1066,7 @@ public sealed class NativeRaceMenuHost
             foreach (var ch in toMove)
             {
                 ch.SetParent(scrollContent, worldPositionStays: false);
-                if (ch is RectTransform chRt && !copiedCtrlH)
+                if (RuntimeCompat.As<RectTransform>(ch) is { } chRt && !copiedCtrlH)
                 {
                     float h = chRt.rect.height > 8f ? chRt.rect.height : chRt.sizeDelta.y;
                     if (h > 8f)
@@ -1105,33 +1106,33 @@ public sealed class NativeRaceMenuHost
         }
 
         // Track Body tab's [F] Random prompt so it ALWAYS fades out when scrolled past the viewport edge!
-        if (tabView is VCharacterCreatorBody bodyView)
+        if (RuntimeCompat.As<VCharacterCreatorBody>(tabView) is { } bodyView)
         {
             _bodyScrollViewport = scrollRect.viewport;
-            _fBodyRandomPromptView ??= AccessTools.Field(typeof(VCharacterCreatorBody), "randomPromptView");
+            _fBodyRandomPromptView ??= RuntimeCompat.Field(typeof(VCharacterCreatorBody), "randomPromptView");
             var promptComp = _fBodyRandomPromptView?.GetValue(bodyView) as Component;
             if (promptComp != null)
             {
-                _bodyRandomPromptRt = promptComp.transform as RectTransform;
+                _bodyRandomPromptRt = RuntimeCompat.As<RectTransform>(promptComp.transform);
                 _bodyRandomPromptGroup = promptComp.GetComponent<CanvasGroup>() ?? promptComp.gameObject.AddComponent<CanvasGroup>();
             }
         }
 
         Canvas.ForceUpdateCanvases();
         var vpRt = scrollRect.viewport;
-        Plugin.Log.LogInfo($"[NativeUI] Wrapped {tabView.GetType().Name}: hadVlg={hadVlg} hadCsf={hadCsf} tabRect={tabRt?.rect.width:F0}x{tabRt?.rect.height:F0} scrollRect={scrollRt.rect.width:F0}x{scrollRt.rect.height:F0} vp={vpRt?.rect.width:F0}x{vpRt?.rect.height:F0} children=[{childDiag}]");
+        Plugin.Log.LogInfo($"[NativeUI] Wrapped {tabView.GetType().Name}: hadVlg={hadVlg} hadCsf={hadCsf} tabRect={(tabRt != null ? tabRt.rect.width : 0f):F0}x{(tabRt != null ? tabRt.rect.height : 0f):F0} scrollRect={scrollRt.rect.width:F0}x{scrollRt.rect.height:F0} vp={(vpRt != null ? vpRt.rect.width : 0f):F0}x{(vpRt != null ? vpRt.rect.height : 0f):F0} children=[{childDiag}]");
         return scrollContent;
     }
 
     private void SyncRectToContentHost(RectTransform targetRt)
     {
         if (targetRt == null) return;
-        var nativeHost = _creatorView?.ContentHost as RectTransform;
-        var parentRt = targetRt.parent as RectTransform;
+        var nativeHost = RuntimeCompat.As<RectTransform>(_creatorView?.ContentHost);
+        var parentRt = RuntimeCompat.As<RectTransform>(targetRt.parent);
         if (nativeHost != null && parentRt != null)
         {
             Vector3[] corners = new Vector3[4];
-            nativeHost.GetWorldCorners(corners);
+            RuntimeCompat.GetWorldCorners(nativeHost, corners);
             Vector3 bl = parentRt.InverseTransformPoint(corners[0]);
             Vector3 tr = parentRt.InverseTransformPoint(corners[2]);
             if (tr.x - bl.x > 80f && tr.y - bl.y > 80f)
@@ -1231,14 +1232,55 @@ public sealed class NativeRaceMenuHost
             RebuildCustomTabContent(saveScrollFirst: true);
     }
 
+    private bool _ringHoldValid;
+    private Vector2 _ringHoldMouse;
+    private Vector3 _ringHoldCamPos;
+    private Quaternion _ringHoldCamRot;
+    private Quaternion _ringHoldCharRot;
+    private float _ringHoldRadius;
+    private bool _ringHoldSym, _ringHoldHit;
+
+    /// <summary>True when nothing the user does could move the brush rings since the last live update.</summary>
+    private bool ShouldHoldBrushRings(Engines.SculptEngine sc, Vector2 cursorScreen)
+    {
+        var cam = Plugin.Target.ActiveCamera ?? Camera.main;
+        Vector3 camPos = cam != null ? cam.transform.position : Vector3.zero;
+        Quaternion camRot = cam != null ? cam.transform.rotation : Quaternion.identity;
+        Quaternion charRot = ViewportCam.CharacterRotation;
+
+        bool idle = _ringHoldValid &&
+                    !Input.GetMouseButton(0) && !Input.GetMouseButton(1) && !Input.GetMouseButton(2) &&
+                    !Input.anyKeyDown && Input.mouseScrollDelta.sqrMagnitude < 1e-6f &&
+                    !ViewportCam.IsResizingBrush && !ViewportCam.IsZBrushNavigating &&
+                    (cursorScreen - _ringHoldMouse).sqrMagnitude < 0.25f &&
+                    (camPos - _ringHoldCamPos).sqrMagnitude < 1e-10f &&
+                    Quaternion.Angle(camRot, _ringHoldCamRot) < 0.01f &&
+                    Quaternion.Angle(charRot, _ringHoldCharRot) < 0.01f &&
+                    Mathf.Abs(sc.BrushRadius - _ringHoldRadius) < 1e-6f &&
+                    sc.SymmetryX == _ringHoldSym && sc.HasHit == _ringHoldHit;
+        if (idle) return true;
+
+        _ringHoldValid = true;
+        _ringHoldMouse = cursorScreen;
+        _ringHoldCamPos = camPos;
+        _ringHoldCamRot = camRot;
+        _ringHoldCharRot = charRot;
+        _ringHoldRadius = sc.BrushRadius;
+        _ringHoldSym = sc.SymmetryX;
+        _ringHoldHit = sc.HasHit;
+        return false;
+    }
+
     /// <summary>
     /// Projects the brush circle (world radius, lying in the surface tangent plane) to screen and sets the ring's
     /// ellipse axes. The normal is smoothed over time so the ring glides instead of snapping between triangles.
     /// Cost: 3 WorldToScreenPoint calls + a 2x2 eigen solve per ring per frame.
     /// </summary>
-    private bool TryLayRingOnSurface(BrushRingGraphic ring, Engines.SculptEngine sc, bool mirror, Vector2 centerLocal, float sf,
-        ref Vector3 smoothedNormal, ref bool smoothedValid)
+    private bool TryLayRingOnSurface(BrushRingGraphic ring, Engines.SculptEngine sc, bool mirror, float sf,
+        ref Vector3 smoothedNormal, ref bool smoothedValid, out Vector3 worldCenter, out Vector3 rawNormal)
     {
+        worldCenter = default;
+        rawNormal = default;
         var cam = Plugin.Target.ActiveCamera ?? Camera.main;
         if (cam == null || !sc.TryGetBrushSurfaceFrame(mirror, out Vector3 cw, out Vector3 nTarget))
         {
@@ -1247,6 +1289,8 @@ public sealed class NativeRaceMenuHost
         }
 
         nTarget.Normalize();
+        worldCenter = cw;
+        rawNormal = nTarget;
         if (!smoothedValid || Vector3.Dot(smoothedNormal, nTarget) < 0.2f)
             smoothedNormal = nTarget; // first frame or big jump (new feature): snap
         else
@@ -1291,6 +1335,7 @@ public sealed class NativeRaceMenuHost
 
     private void HideBrushCursorImages()
     {
+        _ringHoldValid = false;
         if (_brushCursorRt != null) _brushCursorRt.gameObject.SetActive(false);
         if (_brushCenterDotRt != null) _brushCenterDotRt.gameObject.SetActive(false);
         if (_brushSymRingRt != null) _brushSymRingRt.gameObject.SetActive(false);
@@ -1614,7 +1659,7 @@ public sealed class NativeRaceMenuHost
 
     private void OpenBrushPickerAtCursor()
     {
-        if (_brushPickerRt == null || _brushPickerRt.parent is not RectTransform parentRt) return;
+        if (_brushPickerRt == null || RuntimeCompat.As<RectTransform>(_brushPickerRt.parent) is not { } parentRt) return;
         _brushPickerOpen = true;
         _brushPickerHoveredIdx = -1;
         _brushPickerDraggingIntensity = false;
@@ -1732,9 +1777,24 @@ public sealed class NativeRaceMenuHost
         if (_brushPickerRt != null) _brushPickerRt.gameObject.SetActive(false);
     }
 
-    private void UpdateSculptModeHud()
+    private void UpdateBrushPickerInput()
     {
-        if (_sculptOverlay == null) return;
+        if (!IsActiveSculptMode) return;
+        // ZBrush Hold-B Brush Picker: press & hold B -> hover tile -> release B to select!
+        if (Input.GetKeyDown(KeyCode.B) && !_brushPickerOpen)
+            OpenBrushPickerAtCursor();
+        else if (_brushPickerOpen)
+        {
+            if (Input.GetKey(KeyCode.B))
+                UpdateBrushPickerHover();
+            else
+                CloseBrushPicker(applyHovered: true);
+        }
+    }
+
+    public void UpdateSculptModeHud()
+    {
+        if (!IsAttached || _sculptOverlay == null) return;
 
         var sc = Plugin.Sculpt;
         if (ActiveCustomTab != CustomCreatorTab.Sculpt)
@@ -1778,17 +1838,6 @@ public sealed class NativeRaceMenuHost
             return;
         }
 
-        // ZBrush Hold-B Brush Picker: press & hold B -> hover tile -> release B to select!
-        if (Input.GetKeyDown(KeyCode.B) && !_brushPickerOpen)
-            OpenBrushPickerAtCursor();
-        else if (_brushPickerOpen)
-        {
-            if (Input.GetKey(KeyCode.B))
-                UpdateBrushPickerHover();
-            else
-                CloseBrushPicker(applyHovered: true);
-        }
-
         string hk = Plugin.SculptModeHotkey?.Value.ToString().ToUpperInvariant() ?? "TAB";
         string brushName = sc.GetEffectiveBrushLabel();
         string symTag = sc.SymmetryX ? "SYM:ON" : "SYM:OFF";
@@ -1815,7 +1864,7 @@ public sealed class NativeRaceMenuHost
             UnityEngine.Cursor.visible = false;
         }
 
-        if (_brushPickerOpen || MiddleMouseAutoScroll.IsScrolling)
+        if (_brushPickerOpen || ViewportCam.IsZBrushNavigating || MiddleMouseAutoScroll.IsScrolling)
         {
             HideBrushCursorImages();
             if (_brushSizeReadoutRt != null) _brushSizeReadoutRt.gameObject.SetActive(false);
@@ -1843,40 +1892,130 @@ public sealed class NativeRaceMenuHost
             else
                 ringCol = sc.HasHit ? NativeUIStyle.TextSelected : new Color(0.85f, 0.83f, 0.78f, 0.55f);
 
+            // Hold the rings still while the user does nothing: the idle breathing animation re-skins the head every
+            // frame, which otherwise makes both rings tilt / drift by tiny amounts. Any mouse move, button, wheel, key,
+            // brush resize or camera change resumes live tracking immediately.
+            bool holdRings = ShouldHoldBrushRings(sc, cursorScreen);
+
             // Ultra-fast Image transform update (0.001ms, zero Canvas vertex rebuilds, crisp 512x512 mipmapped sprite!)
             _brushCursorRt.gameObject.SetActive(true);
             _brushCursorRt.anchoredPosition = localPt;
             _brushCursorImg.color = ringCol;
             // ZBrush-style: lay the ring flat on the surface under the cursor (ellipse), flat circle off-mesh.
-            if (!TryLayRingOnSurface(_brushCursorImg, sc, mirror: false, localPt, sf, ref _brushRingNormal, ref _brushRingNormalValid))
-                _brushCursorImg.SetCircle(radiusUi);
+            bool mainOnSurf = false;
+            Vector3 mainCw = default, mainN = default;
+            if (!holdRings)
+            {
+                mainOnSurf = TryLayRingOnSurface(_brushCursorImg, sc, mirror: false, sf, ref _brushRingNormal, ref _brushRingNormalValid, out mainCw, out mainN);
+                if (!mainOnSurf)
+                    _brushCursorImg.SetCircle(radiusUi);
+            }
 
             _brushCenterDotRt.gameObject.SetActive(true);
             _brushCenterDotRt.anchoredPosition = localPt;
             _brushCenterDotImg.color = ringCol;
 
-            if (sc.SymmetryX && sc.HasMirrorHit && sc.TryGetMirrorScreenPoint(out Vector2 symScreen) &&
-                RectTransformUtility.ScreenPointToLocalPointInRectangle(_brushCursorLayerRt, symScreen, CanvasCamera, out Vector2 symLocal))
+            if (holdRings)
             {
-                _brushSymRingRt.gameObject.SetActive(true);
-                _brushSymRingRt.anchoredPosition = symLocal;
-                _brushSymRingImg.color = ringCol;
-                if (!TryLayRingOnSurface(_brushSymRingImg, sc, mirror: true, symLocal, sf, ref _brushSymRingNormal, ref _brushSymRingNormalValid))
-                    _brushSymRingImg.SetCircle(radiusUi);
-
-                _brushSymDotRt.gameObject.SetActive(true);
-                _brushSymDotRt.anchoredPosition = symLocal;
-                _brushSymDotImg.color = ringCol;
-
-                // Overlapping symmetry rings fuse into one outline
-                _brushCursorImg.SetOther(symLocal - localPt, _brushSymRingImg.AxisA, _brushSymRingImg.AxisB);
-                _brushSymRingImg.SetOther(localPt - symLocal, _brushCursorImg.AxisA, _brushCursorImg.AxisB);
+                // Geometry frozen: only the colour follows modifier keys (preserving symmetry fade)
+                if (_brushSymRingRt.gameObject.activeSelf)
+                {
+                    Color scCol = ringCol;
+                    scCol.a *= _brushSymRingAlpha;
+                    _brushSymRingImg.color = scCol;
+                }
+                if (_brushSymDotRt.gameObject.activeSelf)
+                {
+                    Color sdCol = ringCol;
+                    sdCol.a *= _brushSymDotAlpha;
+                    _brushSymDotImg.color = sdCol;
+                }
             }
             else
             {
-                _brushSymRingRt.gameObject.SetActive(false);
-                _brushSymDotRt.gameObject.SetActive(false);
-                _brushCursorImg.ClearOther();
+                bool showSymDot = false;
+                bool showSymRing = false;
+                bool fuseRings = false;
+                Vector2 symLocal = default;
+
+                var cam = Plugin.Target.ActiveCamera ?? Camera.main;
+                if (cam != null && sc.SymmetryX && sc.HasMirrorHit &&
+                    sc.TryGetBrushSurfaceFrame(mirror: true, out Vector3 mirCw, out Vector3 mirN) &&
+                    sc.TryGetMirrorScreenPoint(out Vector2 symScreen) &&
+                    RectTransformUtility.ScreenPointToLocalPointInRectangle(_brushCursorLayerRt, symScreen, CanvasCamera, out symLocal))
+                {
+                    mirN.Normalize();
+                    Vector3 camPos = cam.transform.position;
+                    float mirFacing = Vector3.Dot(mirN, (camPos - mirCw).normalized);
+
+                    // Back-face cull first (free: 1 dot product), then early-exit mesh occlusion check if front-facing.
+                    if (mirFacing > 0.08f && !sc.IsWorldPointOccluded(camPos, mirCw, 0.010f))
+                    {
+                        _brushSymDotAlpha = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.08f, 0.28f, mirFacing));
+                        showSymDot = _brushSymDotAlpha > 0.02f;
+
+                        _brushSymRingAlpha = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(0.18f, 0.55f, mirFacing));
+                        if (_brushSymRingAlpha > 0.02f)
+                        {
+                            showSymRing = true;
+                            if (!TryLayRingOnSurface(_brushSymRingImg, sc, mirror: true, sf, ref _brushSymRingNormal, ref _brushSymRingNormalValid, out _, out _))
+                                _brushSymRingImg.SetCircle(radiusUi);
+
+                            // Only fuse into one union outline when both rings truly overlap in 3D AND face the camera
+                            // at a similar angle (clean in front view; avoids awkward cutout/hook shapes at 3/4 angles).
+                            if (mainOnSurf && _brushSymRingAlpha >= 0.85f)
+                            {
+                                float mainFacing = Vector3.Dot(mainN, (camPos - mainCw).normalized);
+                                float maxFuseDist = sc.BrushRadius * 1.98f;
+                                if (mainFacing >= 0.45f &&
+                                    Mathf.Abs(mainFacing - mirFacing) < 0.25f &&
+                                    Vector3.Dot(mainN, mirN) > 0.25f &&
+                                    (mainCw - mirCw).sqrMagnitude < maxFuseDist * maxFuseDist)
+                                {
+                                    fuseRings = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (showSymRing)
+                {
+                    _brushSymRingRt.gameObject.SetActive(true);
+                    _brushSymRingRt.anchoredPosition = symLocal;
+                    Color symCol = ringCol;
+                    symCol.a *= _brushSymRingAlpha;
+                    _brushSymRingImg.color = symCol;
+                }
+                else
+                {
+                    _brushSymRingRt.gameObject.SetActive(false);
+                    _brushSymRingNormalValid = false;
+                }
+
+                if (showSymDot)
+                {
+                    _brushSymDotRt.gameObject.SetActive(true);
+                    _brushSymDotRt.anchoredPosition = symLocal;
+                    Color dotCol = ringCol;
+                    dotCol.a *= _brushSymDotAlpha;
+                    _brushSymDotImg.color = dotCol;
+                }
+                else
+                {
+                    _brushSymDotRt.gameObject.SetActive(false);
+                }
+
+                if (fuseRings)
+                {
+                    _brushCursorImg.SetOther(symLocal - localPt, _brushSymRingImg.AxisA, _brushSymRingImg.AxisB);
+                    _brushSymRingImg.SetOther(localPt - symLocal, _brushCursorImg.AxisA, _brushCursorImg.AxisB);
+                }
+                else
+                {
+                    _brushCursorImg.ClearOther();
+                    _brushSymRingImg.ClearOther();
+                }
             }
 
             if (_brushSizeReadoutRt != null)
@@ -1905,11 +2044,11 @@ public sealed class NativeRaceMenuHost
     {
         if (_bodyRandomPromptRt == null || _bodyRandomPromptGroup == null || _bodyScrollViewport == null)
             return;
-        if (ActiveCustomTab != CustomCreatorTab.None || !(_activeVanillaTab is VCharacterCreatorBody))
+        if (ActiveCustomTab != CustomCreatorTab.None || !RuntimeCompat.Is<VCharacterCreatorBody>(_activeVanillaTab))
             return;
 
-        _bodyScrollViewport.GetWorldCorners(_clipCornersA);
-        _bodyRandomPromptRt.GetWorldCorners(_clipCornersB);
+        RuntimeCompat.GetWorldCorners(_bodyScrollViewport, _clipCornersA);
+        RuntimeCompat.GetWorldCorners(_bodyRandomPromptRt, _clipCornersB);
 
         float vpMinY = _clipCornersA[0].y;
         float vpMaxY = _clipCornersA[2].y;
@@ -1937,7 +2076,7 @@ public sealed class NativeRaceMenuHost
             if (now < _nextCreatorPollTime) return;
             _nextCreatorPollTime = now + 0.25f;
             var cc = World.Any<CharacterCreator>();
-            if (cc != null && !cc.HasBeenDiscarded && !ReferenceEquals(cc, _suppressedCreator) && cc.View<VCharacterCreator>() != null)
+            if (cc != null && !cc.HasBeenDiscarded && !RuntimeCompat.Same(cc, _suppressedCreator) && cc.View<VCharacterCreator>() != null)
                 AttachTo(cc);
             else if (cc == null && _suppressedCreator != null)
                 _suppressedCreator = null;
@@ -1951,14 +2090,15 @@ public sealed class NativeRaceMenuHost
 
         if (!IsAttached) return;
 
-        // B5 + B3: Once HeroRenderer finishes loading the preview body (and RefreshPreset unlocks),
+        // Once HeroRenderer finishes loading the preview body (and RefreshPreset unlocks),
         // snapshot pure vanilla morph baselines, re-apply RaceMenu overrides, and refresh active tab/Sculpt!
         if (_waitingForPreviewBody || _pendingVanillaSnapshotRefresh)
         {
             var hr = _creatorModel?.HeroRenderer;
-            _fChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             bool changing = _fChangingLock?.GetValue(_creatorModel) is bool lockVal && lockVal;
-            bool ready = hr != null && !hr.IsLoading && !changing && _creatorModel.DisplayFeatures?.SafeGameObject != null;
+            bool ready = hr != null && !hr.IsLoading && !changing && _creatorModel.DisplayFeatures?.SafeGameObject != null
+                         && Plugin.Target.Refresh() && Plugin.Target.FindHeadRenderer() != null;
             if (ready)
             {
                 bool wasPresetChange = _pendingVanillaSnapshotRefresh;
@@ -2042,7 +2182,7 @@ public sealed class NativeRaceMenuHost
         _menuAutoScroll.Update(); // before the camera: a middle press over a menu scrolls it instead of panning
         ViewportCam.Update(this);
         UpdateBodyPromptClipping();
-        UpdateSculptModeHud();
+        UpdateBrushPickerInput();
 
         if (_toastTimer > 0f)
         {
@@ -2094,12 +2234,12 @@ public sealed class NativeRaceMenuHost
             RectTransformUtility.RectangleContainsScreenPoint(_customContentHost, screenPos, cam))
             return true;
 
-        var ch = _creatorView?.ContentHost as RectTransform;
+        var ch = RuntimeCompat.As<RectTransform>(_creatorView?.ContentHost);
         if (ch != null && ch.gameObject.activeInHierarchy &&
             RectTransformUtility.RectangleContainsScreenPoint(ch, screenPos, cam))
             return true;
 
-        var th = _creatorView?.TabButtonsHost as RectTransform;
+        var th = RuntimeCompat.As<RectTransform>(_creatorView?.TabButtonsHost);
         if (th != null && th.gameObject.activeInHierarchy &&
             RectTransformUtility.RectangleContainsScreenPoint(th, screenPos, cam))
             return true;

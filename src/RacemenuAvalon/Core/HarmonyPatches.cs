@@ -45,6 +45,9 @@ internal static class HarmonyPatches
         TryPatch(harmony,
             AccessTools.Method(typeof(VHeroRendererBase), nameof(VHeroRendererBase.ShowBody)),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(VHeroRendererBase_ShowBody_Postfix)));
+        TryPatch(harmony,
+            AccessTools.Method(typeof(HeroRendererBase), nameof(HeroRendererBase.ShowBody)),
+            postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(HeroRendererBase_ShowBody_Postfix)));
 
         // 4. Preserve extended morph weights when vanilla BlendShapesFeature spawns
         TryPatch(harmony,
@@ -56,7 +59,7 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(CharacterCreator), "ActualSaveAndClose"),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_ActualSaveAndClose_Prefix)));
 
-        // 6. Attach native uGUI AFTER CharacterCreator.OnFullyInitialized completes (View, Tabs & Body tab are all live!)
+        // 6. Attach native uGUI after CharacterCreator.OnFullyInitialized completes (View, Tabs & Body tab are all live).
         TryPatch(harmony,
             AccessTools.Method(typeof(CharacterCreator), "OnFullyInitialized"),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_OnFullyInitialized_Postfix)));
@@ -75,7 +78,7 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(VCharacterCreatorTattoo), "OnFullyInitialized"),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(VCharacterCreatorTab_OnFullyInitialized_Postfix)));
 
-        // 8. Reset Face morphs & sculpts when user picks a different vanilla Face / Preset / Gender / Randomize!
+        // 8. Reset Face morphs & sculpts when user picks a different vanilla Face / Preset / Gender / Randomize.
         TryPatch(harmony,
             AccessTools.Method(typeof(CharacterCreator), nameof(CharacterCreator.SetHeadShapeIndex)),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SetHeadShapeIndex_Prefix)),
@@ -124,6 +127,16 @@ internal static class HarmonyPatches
                 prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(GameCursor_ProcessEndFrame_Prefix)));
         }
 
+        // 11b. The game's UI dispatcher hands a click to EVERY handler under the pointer (it raycasts through our UI),
+        // so a click on the colour popover card would also press whatever game button sits behind it.
+        var rayHandlerType = AccessTools.TypeByName("Awaken.TG.MVC.UI.Sources.RaycastHandlerSource");
+        if (rayHandlerType != null)
+        {
+            TryPatch(harmony,
+                AccessTools.Method(rayHandlerType, "ProvideHandlers"),
+                prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(RaycastHandlerSource_ProvideHandlers_Prefix)));
+        }
+
         // 12. True Kandra affine bone scaling (PreLateUpdate before Kandra reads transforms + bypass .orthonormal() before GPU upload!)
         TryPatch(harmony,
             AccessTools.Method(typeof(RigManager), nameof(RigManager.CollectBoneMatrices)),
@@ -132,7 +145,7 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(RigManager), nameof(RigManager.UnlockBuffer), new[] { typeof(CommandBuffer) }),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(RigManager_UnlockBuffer_Prefix)));
 
-        // 13. Kandra re-uploads VANILLA vertices whenever a mesh (re-)registers (hero spawn after load, inventory /
+        // 13. v1.16.0: Kandra re-uploads VANILLA vertices whenever a mesh (re-)registers (hero spawn after load, inventory /
         //     character preview HeroRenderer, gear/LOD swaps). Re-upload our cached sculpt + body-morph vertices in the
         //     SAME call so customizations never pop in late.
         TryPatch(harmony,
@@ -236,8 +249,12 @@ internal static class HarmonyPatches
             {
                 Plugin.ActiveState = new RaceMenuState();
             }
-            // Drop GPU vertices cached for the previous character and apply the new profile the moment the hero is live
+            // Drop GPU vertices & bound mesh caches for the previous character, then apply the new profile once live
+            Plugin.Sculpt?.ResetSessionState();
+            Plugin.FaceMorphs?.ResetSessionState();
+            Plugin.BodyMorphs?.ResetSessionState();
             KandraGpu.ClearCache();
+            Plugin.Applier.ResetWatchers();
             Plugin.Applier.RequestApplyWhenReady(0f);
         }
         catch (Exception ex)
@@ -252,10 +269,13 @@ internal static class HarmonyPatches
         {
             if (__instance == null) return;
             var hero = Hero.Current;
-            if (hero != null && ReferenceEquals(__instance.ParentModel, hero))
+            if (hero != null && RuntimeCompat.Same(__instance.ParentModel, hero))
                 Plugin.Applier.RequestApplyWhenReady(0f); // fires the very frame Kandra registers the hero meshes
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.BodyFeatures.Show] {ex.Message}");
+        }
     }
 
     private static void VHeroRendererBase_ShowBody_Postfix(VHeroRendererBase __instance)
@@ -263,19 +283,39 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null || Plugin.ActiveState == null) return;
-            var target = __instance.Target;
-            if (target == null || target.HasBeenDiscarded) return;
-
-            // Skip CharacterCreator's own HeroRenderer — NativeRaceMenuHost handles it directly
-            var cc = Plugin.NativeUI?.ActiveCreatorModel ?? World.Any<CharacterCreator>();
-            if (cc != null && !cc.HasBeenDiscarded && ReferenceEquals(target, cc.HeroRenderer))
-                return;
-
-            var bf = target.BodyFeatures();
-            if (bf != null)
-                Plugin.Applier.ApplyToPreviewAsync(bf, Plugin.ActiveState).Forget();
+            TriggerPreviewApply(__instance.Target);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.VHeroRendererBase.ShowBody] {ex.Message}");
+        }
+    }
+
+    private static void HeroRendererBase_ShowBody_Postfix(HeroRendererBase __instance)
+    {
+        try
+        {
+            if (__instance == null || Plugin.ActiveState == null) return;
+            TriggerPreviewApply(__instance);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.HeroRendererBase.ShowBody] {ex.Message}");
+        }
+    }
+
+    private static void TriggerPreviewApply(HeroRendererBase target)
+    {
+        if (target == null || target.HasBeenDiscarded) return;
+
+        // Skip CharacterCreator's own HeroRenderer — NativeRaceMenuHost handles it directly
+        var cc = Plugin.NativeUI?.ActiveCreatorModel ?? World.Any<CharacterCreator>();
+        if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(target, cc.HeroRenderer))
+            return;
+
+        var bf = target.BodyFeatures();
+        if (bf != null)
+            Plugin.Applier.ApplyToPreviewAsync(bf, Plugin.ActiveState).Forget();
     }
 
     private static void BlendShapesFeature_Spawn_Postfix(BlendShapesFeature __instance)
@@ -292,7 +332,7 @@ internal static class HarmonyPatches
 
             // Handle live CharacterCreator preview (only check when creator is open — zero World.Any<> cost on NPC spawns!)
             var cc = Plugin.NativeUI?.ActiveCreatorModel;
-            if (cc != null && !cc.HasBeenDiscarded && ReferenceEquals(__instance.Features, cc.DisplayFeatures))
+            if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(__instance.Features, cc.DisplayFeatures))
             {
                 Plugin.Target.Refresh();
                 Plugin.Morphs.ApplyAll(Plugin.Target, Plugin.ActiveState);
@@ -303,7 +343,7 @@ internal static class HarmonyPatches
             // Handle in-world Hero.Current: blendshape weights are plain CPU data -> apply them RIGHT NOW (zero pop-in),
             // then let the readiness poll apply the GPU-side customizations as soon as the meshes are registered.
             var hero = Hero.Current;
-            if (hero != null && ReferenceEquals(__instance.Features.ParentModel, hero))
+            if (hero != null && RuntimeCompat.Same(__instance.Features.ParentModel, hero))
             {
                 Plugin.Morphs.ApplyAllToRoot(__instance.Features.SafeGameObject, st);
                 Plugin.Applier.RequestApplyWhenReady(0f);
@@ -313,7 +353,7 @@ internal static class HarmonyPatches
             // Inventory / character-sheet preview (HeroRenderer copies the hero's BodyFeatures onto its own renderers):
             // mirror the hero's RaceMenu face/body morphs onto the preview instantly. Sculpts & body morphs are shared
             // through the Kandra mesh itself (see KandraGpu).
-            if (hero != null && __instance.Features.ParentModel is HeroRendererBase)
+            if (hero != null && RuntimeCompat.Is<HeroRendererBase>(__instance.Features.ParentModel))
                 Plugin.Morphs.ApplyAllToRoot(__instance.Features.SafeGameObject, st);
         }
         catch { }
@@ -324,7 +364,7 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null || material == null) return;
-            bool isFace = __instance is FaceTattooFeature;
+            bool isFace = RuntimeCompat.Is<FaceTattooFeature>(__instance);
             if (!Plugin.Overlays.IsZoneActive(isFace)) return;
             if (!IsPlayerBodyFeatures(__instance.Features)) return;
             Plugin.Overlays.BeforeVanillaTattooApply(material);
@@ -340,7 +380,7 @@ internal static class HarmonyPatches
             if (!IsPlayerBodyFeatures(__instance.Features)) return;
             var colors = Plugin.ActiveState.Colors;
             // A new base tattoo appeared under the overlay layers: re-composite them on top of it
-            bool isFaceTat = __instance is FaceTattooFeature;
+            bool isFaceTat = RuntimeCompat.Is<FaceTattooFeature>(__instance);
             var ovLayers = isFaceTat ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
             bool needOv = ovLayers.Count > 0 || Plugin.Overlays.IsZoneActive(isFaceTat);
             bool needColor = (isFaceTat && colors.FaceTattooColor.Enabled) || (!isFaceTat && colors.BodyTattooColor.Enabled);
@@ -366,10 +406,10 @@ internal static class HarmonyPatches
     {
         if (features == null) return false;
         var hero = Hero.Current;
-        if (hero != null && (ReferenceEquals(features.ParentModel, hero) || features.ParentModel is HeroRendererBase))
+        if (hero != null && (RuntimeCompat.Same(features.ParentModel, hero) || RuntimeCompat.Is<HeroRendererBase>(features.ParentModel)))
             return true;
         var cc = Plugin.NativeUI?.ActiveCreatorModel;
-        if (cc != null && !cc.HasBeenDiscarded && ReferenceEquals(features, cc.DisplayFeatures))
+        if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(features, cc.DisplayFeatures))
             return true;
         return false;
     }
@@ -405,8 +445,8 @@ internal static class HarmonyPatches
             if (__instance == null || hair == null || Plugin.ActiveState == null) return;
             var cc = Plugin.NativeUI?.ActiveCreatorModel;
             var hero = Hero.Current;
-            bool isOurs = (hero != null && ReferenceEquals(__instance.ParentModel, hero)) ||
-                          (cc != null && !cc.HasBeenDiscarded && ReferenceEquals(__instance, cc.DisplayFeatures));
+            bool isOurs = (hero != null && RuntimeCompat.Same(__instance.ParentModel, hero)) ||
+                          (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(__instance, cc.DisplayFeatures));
             if (!isOurs) return;
 
             var kr = hair.GetComponentInChildren<KandraRenderer>(true);
@@ -446,7 +486,7 @@ internal static class HarmonyPatches
             Plugin.Applier.CaptureVanillaSelections(Plugin.Target, Plugin.ActiveState);
             Plugin.Applier.SaveCurrentToCoSave();
             Plugin.Applier.RequestApplyWhenReady(1.25f); // wait out the creator's ToBlack(1f) + TryReloadBodyWithEquips, then apply
-            Plugin.NativeUI.Detach(suppressCurrent: true); // B2: prevent re-attach during ToBlack/reload window!
+            Plugin.NativeUI.Detach(suppressCurrent: true); // prevent re-attach during ToBlack/reload window
         }
         catch { }
     }
@@ -491,7 +531,7 @@ internal static class HarmonyPatches
             // the player's actual Hero appearance with Preset 0 and never wipes RaceMenu ActiveState!
             if (!Plugin.NativeUI.IsAttached)
             {
-                _fCreatorOnlyPanel ??= AccessTools.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
+                _fCreatorOnlyPanel ??= RuntimeCompat.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
                 bool isMidGame = _fCreatorOnlyPanel?.GetValue(__instance) is bool onlyPanel && onlyPanel;
                 if (isMidGame)
                 {
@@ -502,7 +542,7 @@ internal static class HarmonyPatches
             }
 
             if (Plugin.NativeUI.SuppressNextPresetRefresh) return true;
-            _fCreatorChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return true;
 
             // Restore outgoing GPU body meshes cleanly in case Preset switches gender!
@@ -518,8 +558,8 @@ internal static class HarmonyPatches
     {
         try
         {
-            _fCreatorPresetData ??= AccessTools.Field(typeof(CharacterCreator), "_presetData");
-            _fCreatorFeatures ??= AccessTools.Field(typeof(CharacterCreator), "_features");
+            _fCreatorPresetData ??= RuntimeCompat.Field(typeof(CharacterCreator), "_presetData");
+            _fCreatorFeatures ??= RuntimeCompat.Field(typeof(CharacterCreator), "_features");
             if (_fCreatorPresetData == null) return;
 
             var tpl = cc.Template;
@@ -586,7 +626,7 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null || Plugin.NativeUI == null || Plugin.NativeUI.SuppressNextPresetRefresh) return;
-            _fCreatorChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return;
             if (index == __instance.GetHeadShapeIndex()) return;
 
@@ -617,7 +657,7 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null || Plugin.NativeUI == null || Plugin.NativeUI.SuppressNextPresetRefresh) return;
-            _fCreatorChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return;
             if (index == __instance.GetGenderIndex()) return;
 
@@ -636,7 +676,7 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null || Plugin.NativeUI == null || !Plugin.NativeUI.IsAttached || Plugin.NativeUI.SuppressNextPresetRefresh) return;
-            _fCreatorChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return;
 
             // Restore outgoing GPU body meshes cleanly in case Preset/Randomize switches gender!
@@ -653,7 +693,7 @@ internal static class HarmonyPatches
         {
             if (!__runOriginal || Plugin.NativeUI == null || !Plugin.NativeUI.IsAttached) return;
             Plugin.Morphs.MarkVanillaSnapshotDirty();
-            Plugin.NativeUI.NotifyVanillaPresetChanging(); // B3: re-snapshot once async RefreshPreset completes!
+            Plugin.NativeUI.NotifyVanillaPresetChanging(); // re-snapshot once async RefreshPreset completes
         }
         catch { }
     }
@@ -677,7 +717,7 @@ internal static class HarmonyPatches
         {
             var st = Plugin.ActiveState;
             if (__instance == null || material == null || st?.Assets == null) return;
-            bool isFace = __instance is FaceSkinTexturesFeature;
+            bool isFace = RuntimeCompat.Is<FaceSkinTexturesFeature>(__instance);
             string id = isFace ? st.Assets.FaceSkinAssetId : st.Assets.BodySkinAssetId;
             if (!CustomAssetRegistry.IsCustomId(id)) return;
             if (!IsPlayerBodyFeatures(__instance.Features)) return;
@@ -692,7 +732,7 @@ internal static class HarmonyPatches
         {
             var st = Plugin.ActiveState;
             if (__instance == null || st == null) return;
-            bool isFace = __instance is FaceTattooFeature;
+            bool isFace = RuntimeCompat.Is<FaceTattooFeature>(__instance);
             bool hasOv = Plugin.Overlays.IsZoneActive(isFace) || (isFace ? st.FaceOverlays : st.BodyOverlays).Count > 0;
             if (!hasOv) return;
             if (!IsPlayerBodyFeatures(__instance.Features)) return;
@@ -720,7 +760,7 @@ internal static class HarmonyPatches
         try
         {
             if (cc == null || Plugin.NativeUI == null || !Plugin.NativeUI.IsAttached || Plugin.NativeUI.SuppressNextPresetRefresh) return;
-            _fCreatorChangingLock ??= AccessTools.Field(typeof(CharacterCreator), "_changingLock");
+            _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             if (_fCreatorChangingLock?.GetValue(cc) is bool locked && locked) return;
             Plugin.Assets.OnVanillaPartSelected(cc, cat, index, current);
         }
@@ -736,6 +776,18 @@ internal static class HarmonyPatches
     private static void CharacterCreator_SetFaceSkinIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.FaceSkin, index, __instance?.GetFaceSkinIndex() ?? -1);
     private static void CharacterCreator_SetFaceTattooIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.FaceTattoo, index, __instance?.GetFaceTattooIndex() ?? -1);
     private static void CharacterCreator_SetBodyTattooIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.BodyTattoo, index, __instance?.GetBodyTattooIndex() ?? -1);
+
+    private static bool RaycastHandlerSource_ProvideHandlers_Prefix()
+    {
+        try
+        {
+            var ui = Plugin.NativeUI;
+            if (ui != null && ui.ColorPopover.IsOpen && ui.ColorPopover.ContainsScreenPoint(Input.mousePosition))
+                return false; // pointer is on our popover card: game UI gets no handlers under it
+        }
+        catch { }
+        return true;
+    }
 
     private static bool GameCursor_ProcessEndFrame_Prefix()
     {

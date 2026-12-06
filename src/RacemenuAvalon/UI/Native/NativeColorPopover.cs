@@ -11,9 +11,8 @@ namespace RacemenuAvalon.UI.Native;
 /// <summary>
 /// Single shared floating HSV Color Popover:
 /// - Backdrop and Card are siblings under a plain root so clicking inside the SV square never closes the popover.
-/// - Fixed preview swatch height (18px), recent swatch LayoutElements (18x18), header forceExpandWidth=false.
 /// - Tracks _wasInitiallyEnabled so Revert restores vanilla cleanly when override started off.
-/// - Canvas-mode-independent positioning at left-column right edge + 12px, records recent only on change, uses svRt.rect.
+/// - Canvas-mode-independent positioning at left-column right edge + 14px, recording recent swatches only on change.
 /// </summary>
 public readonly struct ColorPresetSwatch
 {
@@ -121,7 +120,7 @@ public sealed class NativeColorPopover
         // 2D SV Square (176x160) + Vertical Hue Strip (20x160)
         var pickerRow = NativeUIStyle.CreateFixedRow(cardImg.transform, 160f, 8f, forceExpandWidth: false);
 
-        var svGo = new GameObject("SVSquare", typeof(RectTransform), typeof(RawImage), typeof(SVPadHandler));
+        var svGo = RuntimeCompat.NewGameObject("SVSquare", typeof(RectTransform), typeof(RawImage), typeof(SVPadHandler));
         svGo.transform.SetParent(pickerRow.transform, false);
         var svLe = svGo.AddComponent<LayoutElement>();
         svLe.minWidth = 178f; svLe.preferredWidth = 178f; svLe.flexibleWidth = 0f;
@@ -145,7 +144,7 @@ public sealed class NativeColorPopover
         _svReticle.sizeDelta = new Vector2(11f, 11f);
         _svReticle.anchorMin = _svReticle.anchorMax = Vector2.zero;
 
-        var hueGo = new GameObject("HueStrip", typeof(RectTransform), typeof(RawImage), typeof(SVPadHandler));
+        var hueGo = RuntimeCompat.NewGameObject("HueStrip", typeof(RectTransform), typeof(RawImage), typeof(SVPadHandler));
         hueGo.transform.SetParent(pickerRow.transform, false);
         var hueLe = hueGo.AddComponent<LayoutElement>();
         hueLe.minWidth = 20f; hueLe.preferredWidth = 20f; hueLe.flexibleWidth = 0f;
@@ -226,7 +225,7 @@ public sealed class NativeColorPopover
             RebuildSVTexture();
             UpdateReticles();
 
-            // B1: Mutually exclusive — if override was already active, restore initial custom color; otherwise revert to vanilla!
+            // Mutually exclusive: if override was already active, restore initial custom color; otherwise revert to vanilla.
             if (_wasInitiallyEnabled)
                 Emit(updateHex: true);
             else
@@ -327,7 +326,7 @@ public sealed class NativeColorPopover
     public void Close()
     {
         if (_root == null || !_root.activeSelf) return;
-        if (_changedThisSession)
+        if (_changedThisSession) // Q4
             RecordRecent(CurrentColor);
         _root.SetActive(false);
     }
@@ -379,14 +378,14 @@ public sealed class NativeColorPopover
         if (columnAnchor != null)
         {
             Vector3[] colCorners = new Vector3[4];
-            columnAnchor.GetWorldCorners(colCorners);
+            RuntimeCompat.GetWorldCorners(columnAnchor, colCorners);
             Vector3 localTR = _rootRect.InverseTransformPoint(colCorners[2]);
             x = localTR.x + 14f;
         }
         else if (chipAnchor != null)
         {
             Vector3[] corners = new Vector3[4];
-            chipAnchor.GetWorldCorners(corners);
+            RuntimeCompat.GetWorldCorners(chipAnchor, corners);
             Vector3 localTR = _rootRect.InverseTransformPoint(corners[2]);
             x = localTR.x + 14f;
         }
@@ -394,7 +393,7 @@ public sealed class NativeColorPopover
         if (chipAnchor != null)
         {
             Vector3[] corners = new Vector3[4];
-            chipAnchor.GetWorldCorners(corners);
+            RuntimeCompat.GetWorldCorners(chipAnchor, corners);
             Vector3 localTR = _rootRect.InverseTransformPoint(corners[2]);
             y = localTR.y + 10f;
         }
@@ -431,7 +430,7 @@ public sealed class NativeColorPopover
 
     private void UpdateReticles()
     {
-        // Use live RectTransform dimensions instead of hardcoded constants
+        // Q5: Use live RectTransform dimensions instead of hardcoded constants
         if (_svReticle != null && _svImage != null)
         {
             Rect r = _svImage.rectTransform.rect;
@@ -509,17 +508,64 @@ public sealed class NativeColorPopover
         }
     }
 
+#if IL2CPP
+    // IL2CPP: injected classes don't reliably receive EventSystem pointer callbacks, so the pad polls the mouse itself
+    // (press must land on the pad as the topmost UI hit; it then keeps tracking until release, like a drag).
+    internal sealed class SVPadHandler : MonoBehaviour
+#else
     private sealed class SVPadHandler : MonoBehaviour, IPointerDownHandler, IDragHandler
+#endif
     {
+#if IL2CPP
+        public SVPadHandler(System.IntPtr ptr) : base(ptr) { }
+
+        private static readonly List<RaycastResult> s_hits = new List<RaycastResult>();
+        private bool _dragging;
+        private Vector2 _lastMouse = new Vector2(float.NaN, float.NaN);
+
+        private void OnDisable() => _dragging = false;
+
+        private void Update()
+        {
+            Vector2 mp = Input.mousePosition;
+            if (Input.GetMouseButtonDown(0))
+            {
+                _dragging = IsTopmostUnder(mp);
+                _lastMouse = new Vector2(float.NaN, float.NaN);
+            }
+            if (!_dragging) return;
+            if (!Input.GetMouseButton(0)) { _dragging = false; return; }
+            if (mp == _lastMouse) return;
+            _lastMouse = mp;
+            HandleScreen(mp, EventCamera());
+        }
+
+        private bool IsTopmostUnder(Vector2 mp)
+        {
+            var es = EventSystem.current;
+            if (es == null) return false;
+            s_hits.Clear();
+            es.RaycastAll(new PointerEventData(es) { position = mp }, s_hits);
+            return s_hits.Count > 0 && s_hits[0].gameObject != null && RuntimeCompat.Same(s_hits[0].gameObject, gameObject);
+        }
+
+        private Camera EventCamera()
+        {
+            var canvas = GetComponentInParent<Canvas>();
+            if (canvas == null) return null;
+            canvas = canvas.rootCanvas;
+            return canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null : canvas.worldCamera;
+        }
+#endif
         public Action<float, float> OnDragNormalized;
 
-        public void OnPointerDown(PointerEventData eventData) => Handle(eventData);
-        public void OnDrag(PointerEventData eventData) => Handle(eventData);
+        public void OnPointerDown(PointerEventData eventData) => HandleScreen(eventData.position, eventData.pressEventCamera);
+        public void OnDrag(PointerEventData eventData) => HandleScreen(eventData.position, eventData.pressEventCamera);
 
-        private void Handle(PointerEventData eventData)
+        private void HandleScreen(Vector2 screenPos, Camera cam)
         {
-            var rt = (RectTransform)transform;
-            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, eventData.position, eventData.pressEventCamera, out Vector2 lp))
+            var rt = RuntimeCompat.As<RectTransform>(transform);
+            if (RectTransformUtility.ScreenPointToLocalPointInRectangle(rt, screenPos, cam, out Vector2 lp))
             {
                 Rect r = rt.rect;
                 float nx = Mathf.InverseLerp(r.xMin, r.xMax, lp.x);

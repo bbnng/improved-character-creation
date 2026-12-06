@@ -2,6 +2,8 @@ using System;
 using UnityEngine;
 using UnityEngine.UI;
 
+using RacemenuAvalon.Core;
+
 namespace RacemenuAvalon.UI.Native;
 
 /// <summary>
@@ -13,6 +15,9 @@ namespace RacemenuAvalon.UI.Native;
 /// </summary>
 public sealed class CollapseAnimator : MonoBehaviour
 {
+#if IL2CPP
+    public CollapseAnimator(System.IntPtr ptr) : base(ptr) { }
+#endif
     private const float ExpandTime = 0.24f;
     private const float CollapseTime = 0.18f;
     private const float MaxStep = 1f / 30f; // a hitch never makes the tween skip ahead
@@ -56,7 +61,7 @@ public sealed class CollapseAnimator : MonoBehaviour
     {
         if (_inited) return;
         _inited = true;
-        _rt = (RectTransform)transform;
+        _rt = RuntimeCompat.As<RectTransform>(transform);
         _group = GetComponent<HorizontalOrVerticalLayoutGroup>();
         if (_group != null) _groupCtrlH0 = _group.childControlHeight;
         _le = GetComponent<LayoutElement>();
@@ -87,7 +92,7 @@ public sealed class CollapseAnimator : MonoBehaviour
         }
         Expanded = expand;
 
-        var parent = _rt.parent as RectTransform;
+        var parent = RuntimeCompat.As<RectTransform>(_rt.parent);
         if (!animate || parent == null || !parent.gameObject.activeInHierarchy)
         {
             Snap();
@@ -199,7 +204,7 @@ public sealed class CollapseAnimator : MonoBehaviour
     {
         // A body that was never shown still has its creation width; size it like the layout will before measuring
         var pg = parent.GetComponent<HorizontalOrVerticalLayoutGroup>();
-        if (pg is VerticalLayoutGroup && pg.childControlWidth && pg.childForceExpandWidth)
+        if (RuntimeCompat.Is<VerticalLayoutGroup>(pg) && pg.childControlWidth && pg.childForceExpandWidth)
         {
             float w = parent.rect.width - pg.padding.horizontal;
             if (w > 1f && Mathf.Abs(_rt.rect.width - w) > 0.5f)
@@ -229,7 +234,7 @@ public sealed class CollapseAnimator : MonoBehaviour
         _le.preferredHeight = _lePref0;
         _le.flexibleHeight = _leFlex0;
         _le.enabled = _leEnabled0 && !_leAdded;
-        if (_rt.parent is RectTransform p) LayoutRebuilder.MarkLayoutForRebuild(p);
+        if (RuntimeCompat.As<RectTransform>(_rt.parent) is { } p) LayoutRebuilder.MarkLayoutForRebuild(p);
     }
 
     private void Apply(float h)

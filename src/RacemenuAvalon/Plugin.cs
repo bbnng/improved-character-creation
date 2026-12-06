@@ -3,6 +3,9 @@ using System.IO;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+#if IL2CPP
+using BepInEx.Unity.IL2CPP;
+#endif
 using HarmonyLib;
 using RacemenuAvalon.Core;
 using RacemenuAvalon.Engines;
@@ -13,15 +16,23 @@ using UnityEngine;
 namespace RacemenuAvalon;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+#if IL2CPP
+public sealed class Plugin : BasePlugin
+#else
 public sealed class Plugin : BaseUnityPlugin
+#endif
 {
     public const string PluginGuid = "com.racemenu.avalon";
     public const string PluginName = "RaceMenu Avalon";
-    public const string PluginVersion = "0.8.0";
-    public const string DisplayVersion = "b0.8";
+    public const string PluginVersion = "0.8.1";
+    public const string DisplayVersion = "b0.8.1";
 
     public static Plugin Instance { get; private set; }
+#if IL2CPP
+    public static new ManualLogSource Log { get; private set; }
+#else
     public static ManualLogSource Log { get; private set; }
+#endif
     public static string PluginDir { get; private set; }
 
     // Config entries
@@ -49,11 +60,27 @@ public sealed class Plugin : BaseUnityPlugin
 
     private Harmony _harmony;
 
+#if IL2CPP
+    public override void Load()
+    {
+        Instance = this;
+        Log = base.Log;
+        Il2CppSupport.RegisterTypes();
+        Initialize();
+    }
+#else
     private void Awake()
     {
         Instance = this;
         Log = Logger;
-        PluginDir = Path.GetDirectoryName(Info.Location) ?? Path.Combine(Paths.PluginPath, "RacemenuAvalon");
+        Initialize();
+    }
+#endif
+
+    private void Initialize()
+    {
+        PluginDir = Path.GetDirectoryName(typeof(Plugin).Assembly.Location);
+        if (string.IsNullOrEmpty(PluginDir)) PluginDir = Path.Combine(Paths.PluginPath, "RacemenuAvalon");
 
         BindConfig();
         EnsureDirectories();
@@ -77,18 +104,27 @@ public sealed class Plugin : BaseUnityPlugin
         HarmonyPatches.Install(_harmony);
 
         var hostGo = new GameObject("RaceMenuAvalonHost");
-        DontDestroyOnLoad(hostGo);
+        UnityEngine.Object.DontDestroyOnLoad(hostGo);
         hostGo.hideFlags = HideFlags.HideAndDontSave;
         hostGo.AddComponent<RaceMenuHostBehaviour>();
 
         Log.LogInfo($"{PluginName} {DisplayVersion} (Native UI) initialized! Open Character Creator or press {ToggleHotkey.Value} in-game.");
     }
 
+#if IL2CPP
+    public override bool Unload()
+    {
+        NativeUI?.Detach();
+        _harmony?.UnpatchSelf();
+        return true;
+    }
+#else
     private void OnDestroy()
     {
         NativeUI?.Detach();
         _harmony?.UnpatchSelf();
     }
+#endif
 
     private void BindConfig()
     {
@@ -132,10 +168,17 @@ public sealed class Plugin : BaseUnityPlugin
 
 public sealed class RaceMenuHostBehaviour : MonoBehaviour
 {
+#if IL2CPP
+    public RaceMenuHostBehaviour(IntPtr ptr) : base(ptr) { }
+#endif
+
     private void Update()
     {
         try
         {
+#if IL2CPP
+            Cysharp.Threading.Tasks.UniTaskShim.Tick(); // resumes our async methods on the main thread
+#endif
             if (Input.GetKeyDown(Plugin.ToggleHotkey.Value))
             {
                 Plugin.NativeUI.ToggleShowRaceMenu();
@@ -143,7 +186,9 @@ public sealed class RaceMenuHostBehaviour : MonoBehaviour
 
             Plugin.NativeUI.Update();
             Plugin.Sculpt.Update();
+            Plugin.NativeUI.UpdateSculptModeHud();
             Plugin.Applier.UpdateDeferredReapply();
+            KandraGpu.Tick();
         }
         catch (Exception ex)
         {
