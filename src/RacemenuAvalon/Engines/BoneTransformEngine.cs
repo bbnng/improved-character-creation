@@ -102,6 +102,14 @@ public sealed class BoneTransformEngine
     private int _preparedFrame = -1;
     private KandraRig _preparedRig;
 
+    // Optional secondary rig for Inventory / Character Sheet / Transmog preview HeroRenderer so both the
+    // world hero and preview mannequin receive live bone scaling simultaneously without overwriting _cachedRig.
+    private KandraRig _previewRig;
+    private BoneMeta[] _previewBoneMeta = Array.Empty<BoneMeta>();
+    private float _previewForwardSign = 1f;
+    private Vector3[] _previewWorldPos = Array.Empty<Vector3>();
+    private float3x4[] _previewMatrices = Array.Empty<float3x4>();
+
     private static AccessTools.FieldRef<RigManager, uint> _refBonesInFlight;
     private static AccessTools.FieldRef<RigManager, JobHandle> _refReadTransform;
     private static AccessTools.FieldRef<RigManager, NativeArray<Bone>> _refInputBonesArray;
@@ -145,11 +153,47 @@ public sealed class BoneTransformEngine
             return;
         }
 
-        Transform[] bones = _cachedRig.bones;
-        int count = bones.Length;
-        _boneMeta = new BoneMeta[count];
+        BuildRigMeta(_cachedRig, out _boneMeta, out _forwardSign, out _hasBreastBones, _boneNameToIndex, _availableBones);
+        int count = _boneMeta.Length;
         _scratchWorldPos = new Vector3[count];
         _scratchMatrices = new float3x4[count];
+
+        _availableBones.Sort(StringComparer.OrdinalIgnoreCase);
+        Plugin.Log.LogInfo($"[Bones] Bound rig ({count} bones, hasBreast={_hasBreastBones}, fwdSign={_forwardSign:+0;-0}).");
+    }
+
+    /// <summary>Binds a secondary preview rig (Inventory / Character Sheet) without disturbing the world hero's primary rig.</summary>
+    public void SetPreviewRig(TargetContext ctx)
+    {
+        if (ctx == null || !ctx.IsValid || ctx.Rig == null || ctx.Rig.bones == null || ctx.Rig.bones.Length == 0)
+            return;
+        if (RuntimeCompat.Same(ctx.Rig, _cachedRig))
+        {
+            ClearPreviewRig();
+            return;
+        }
+        if (RuntimeCompat.Same(ctx.Rig, _previewRig) && _previewBoneMeta.Length == ctx.Rig.bones.Length)
+            return;
+
+        _previewRig = ctx.Rig;
+        BuildRigMeta(_previewRig, out _previewBoneMeta, out _previewForwardSign, out _, null, null);
+        int count = _previewBoneMeta.Length;
+        _previewWorldPos = new Vector3[count];
+        _previewMatrices = new float3x4[count];
+    }
+
+    public void ClearPreviewRig()
+    {
+        _previewRig = null;
+        _previewBoneMeta = Array.Empty<BoneMeta>();
+    }
+
+    private static void BuildRigMeta(KandraRig rig, out BoneMeta[] boneMeta, out float forwardSign, out bool hasBreast,
+        Dictionary<string, int> nameToIndex, List<string> availableBones)
+    {
+        Transform[] bones = rig.bones;
+        int count = bones.Length;
+        boneMeta = new BoneMeta[count];
 
         var transformToIdx = new Dictionary<Transform, int>(count);
         for (int i = 0; i < count; i++)
@@ -159,18 +203,18 @@ public sealed class BoneTransformEngine
             if (!transformToIdx.ContainsKey(t))
                 transformToIdx[t] = i;
 
-            string name = (_cachedRig.boneNames != null && i < _cachedRig.boneNames.Length)
-                ? _cachedRig.boneNames[i].ToString()
+            string name = (rig.boneNames != null && i < rig.boneNames.Length)
+                ? rig.boneNames[i].ToString()
                 : t.name;
             if (string.IsNullOrEmpty(name)) name = t.name;
 
-            _boneMeta[i].Name = name;
-            _boneMeta[i].ParentIndex = -1;
+            boneMeta[i].Name = name;
+            boneMeta[i].ParentIndex = -1;
 
-            if (!_boneNameToIndex.ContainsKey(name))
+            if (nameToIndex != null && !nameToIndex.ContainsKey(name))
             {
-                _boneNameToIndex[name] = i;
-                _availableBones.Add(name);
+                nameToIndex[name] = i;
+                availableBones?.Add(name);
             }
         }
 
@@ -184,7 +228,7 @@ public sealed class BoneTransformEngine
             {
                 if (transformToIdx.TryGetValue(p, out int pIdx) && pIdx != i)
                 {
-                    _boneMeta[i].ParentIndex = pIdx;
+                    boneMeta[i].ParentIndex = pIdx;
                     break;
                 }
                 p = p.parent;
@@ -192,19 +236,19 @@ public sealed class BoneTransformEngine
         }
 
         // Compute anatomical local axes & primary child bone length axis
-        Transform rigTf = _cachedRig.transform;
+        Transform rigTf = rig.transform;
         Vector3 rigRight = rigTf != null ? rigTf.right.normalized : Vector3.right;
         Vector3 rigUp = rigTf != null ? rigTf.up.normalized : Vector3.up;
         Vector3 rigFwd = rigTf != null ? rigTf.forward.normalized : Vector3.forward;
 
         // Verify true anatomical front direction using Foot -> Toe vector (fallback +1f)
-        _forwardSign = 1f;
+        forwardSign = 1f;
         Transform footTf = null, toeTf = null;
         for (int i = 0; i < count; i++)
         {
             var t = bones[i];
             if (t == null) continue;
-            string l = (_boneMeta[i].Name ?? "").ToLowerInvariant();
+            string l = (boneMeta[i].Name ?? "").ToLowerInvariant();
             if (footTf == null && (l == "leftfoot" || l.EndsWith("foot_l"))) footTf = t;
             if (toeTf == null && (l.Contains("lefttoe") || l.Contains("toe_l") || l.Contains("toebase"))) toeTf = t;
         }
@@ -212,7 +256,7 @@ public sealed class BoneTransformEngine
         {
             Vector3 ft = toeTf.position - footTf.position;
             if (ft.sqrMagnitude > 1e-5f && Vector3.Dot(ft.normalized, rigFwd) < -0.1f)
-                _forwardSign = -1f;
+                forwardSign = -1f;
         }
 
         // First child map (skipping fix/hair/twist/ik bones) for limb length axis detection
@@ -220,15 +264,15 @@ public sealed class BoneTransformEngine
         for (int i = 0; i < count; i++) primaryChild[i] = -1;
         for (int i = 0; i < count; i++)
         {
-            int p = _boneMeta[i].ParentIndex;
+            int p = boneMeta[i].ParentIndex;
             if (p < 0 || p >= count || primaryChild[p] >= 0) continue;
-            string n = (_boneMeta[i].Name ?? "").ToLowerInvariant();
+            string n = (boneMeta[i].Name ?? "").ToLowerInvariant();
             if (n.Contains("fix") || n.Contains("hair") || n.Contains("twist") || n.Contains("ik") || n.Contains("socket"))
                 continue;
             primaryChild[p] = i;
         }
 
-        _hasBreastBones = false;
+        hasBreast = false;
         for (int i = 0; i < count; i++)
         {
             var t = bones[i];
@@ -251,18 +295,15 @@ public sealed class BoneTransformEngine
                     lenAxis = PickBestAxis(ax0, ax1, ax2, toChild.normalized, excludeA: -1);
             }
 
-            var role = ClassifyRole(_boneMeta[i].Name);
-            if (role == AnatomicalRole.Breast) _hasBreastBones = true;
-            _boneMeta[i].WidthAxis = wAxis;
-            _boneMeta[i].HeightAxis = hAxis;
-            _boneMeta[i].DepthAxis = dAxis;
-            _boneMeta[i].LengthAxis = lenAxis;
-            _boneMeta[i].Role = role;
-            _boneMeta[i].IsHierarchicalRoot = role == AnatomicalRole.Head || role == AnatomicalRole.Hand || role == AnatomicalRole.Foot;
+            var role = ClassifyRole(boneMeta[i].Name);
+            if (role == AnatomicalRole.Breast) hasBreast = true;
+            boneMeta[i].WidthAxis = wAxis;
+            boneMeta[i].HeightAxis = hAxis;
+            boneMeta[i].DepthAxis = dAxis;
+            boneMeta[i].LengthAxis = lenAxis;
+            boneMeta[i].Role = role;
+            boneMeta[i].IsHierarchicalRoot = role == AnatomicalRole.Head || role == AnatomicalRole.Hand || role == AnatomicalRole.Foot;
         }
-
-        _availableBones.Sort(StringComparer.OrdinalIgnoreCase);
-        Plugin.Log.LogInfo($"[Bones] Bound rig ({count} bones, hasBreast={_hasBreastBones}, fwdSign={_forwardSign:+0;-0}).");
     }
 
     private static int PickBestAxis(Vector3 a0, Vector3 a1, Vector3 a2, Vector3 targetDir, int excludeA)
@@ -677,12 +718,20 @@ public sealed class BoneTransformEngine
                 RefreshRig(Plugin.Target, force: true);
         }
 
+        ComputeRigMatrices(rig, _boneMeta, _forwardSign, ref _scratchWorldPos, ref _scratchMatrices);
+        _preparedFrame = Time.frameCount;
+        _preparedRig = rig;
+    }
+
+    private static void ComputeRigMatrices(KandraRig rig, BoneMeta[] boneMeta, float forwardSign,
+        ref Vector3[] scratchWorldPos, ref float3x4[] scratchMatrices)
+    {
         Transform[] bones = rig.bones;
         int count = bones.Length;
-        if (_scratchMatrices.Length < count)
+        if (scratchMatrices.Length < count)
         {
-            _scratchMatrices = new float3x4[count];
-            _scratchWorldPos = new Vector3[count];
+            scratchMatrices = new float3x4[count];
+            scratchWorldPos = new Vector3[count];
         }
 
         var state = Plugin.ActiveState;
@@ -693,21 +742,21 @@ public sealed class BoneTransformEngine
         Vector3 floorPivot = rigTf != null ? rigTf.position : Vector3.zero;
         Vector3 rigRight = rigTf != null ? rigTf.right.normalized : Vector3.right;
         Vector3 rigUp = rigTf != null ? rigTf.up.normalized : Vector3.up;
-        Vector3 rigForward = (rigTf != null ? (Vector3)rigTf.forward.normalized : Vector3.forward) * _forwardSign;
+        Vector3 rigForward = (rigTf != null ? (Vector3)rigTf.forward.normalized : Vector3.forward) * forwardSign;
 
         // Precompute shoulder-span outward offset (so Shoulder Width genuinely widens/narrows arms cleanly!)
         bool hasBoneEntries = state != null && state.BoneTransforms != null && state.BoneTransforms.Count > 0;
         float shoulderSpanShiftL = 0f;
         float shoulderSpanShiftR = 0f;
-        if (hasBoneEntries && _boneMeta.Length == count)
+        if (hasBoneEntries && boneMeta.Length == count)
         {
             for (int i = 0; i < count; i++)
             {
-                var role = _boneMeta[i].Role;
+                var role = boneMeta[i].Role;
                 if (role != AnatomicalRole.ShoulderL && role != AnatomicalRole.ShoulderR) continue;
-                if (state.BoneTransforms.TryGetValue(_boneMeta[i].Name, out var sEntry) && sEntry != null)
+                if (state.BoneTransforms.TryGetValue(boneMeta[i].Name, out var sEntry) && sEntry != null)
                 {
-                    float sw = GetAxis(sEntry.Scale, _boneMeta[i].WidthAxis);
+                    float sw = GetAxis(sEntry.Scale, boneMeta[i].WidthAxis);
                     float shift = (sw - 1f) * 0.048f;
                     if (role == AnatomicalRole.ShoulderL) shoulderSpanShiftL = shift;
                     else shoulderSpanShiftR = shift;
@@ -721,28 +770,28 @@ public sealed class BoneTransformEngine
             var t = bones[i];
             if (t == null)
             {
-                _scratchMatrices[i] = Affine.Identity;
-                _scratchWorldPos[i] = Vector3.zero;
+                scratchMatrices[i] = Affine.Identity;
+                scratchWorldPos[i] = Vector3.zero;
                 continue;
             }
             var m = MatrixToAffine3x4(t.localToWorldMatrix);
-            _scratchMatrices[i] = m;
-            _scratchWorldPos[i] = new Vector3(m.c3.x, m.c3.y, m.c3.z);
+            scratchMatrices[i] = m;
+            scratchWorldPos[i] = new Vector3(m.c3.x, m.c3.y, m.c3.z);
         }
 
-        if (state != null && _boneMeta.Length == count)
+        if (state != null && boneMeta.Length == count)
         {
             // Determine side sign for Left/Right arms so Shoulder Span always shifts outward regardless of rig facing
             float signL = -1f, signR = 1f;
             int idxArmL = -1, idxArmR = -1;
             for (int i = 0; i < count; i++)
             {
-                if (_boneMeta[i].Role == AnatomicalRole.UpperArmL) idxArmL = i;
-                else if (_boneMeta[i].Role == AnatomicalRole.UpperArmR) idxArmR = i;
+                if (boneMeta[i].Role == AnatomicalRole.UpperArmL) idxArmL = i;
+                else if (boneMeta[i].Role == AnatomicalRole.UpperArmR) idxArmR = i;
             }
             if (idxArmL >= 0 && idxArmR >= 0)
             {
-                Vector3 diff = _scratchWorldPos[idxArmR] - _scratchWorldPos[idxArmL];
+                Vector3 diff = scratchWorldPos[idxArmR] - scratchWorldPos[idxArmL];
                 float proj = Vector3.Dot(diff, rigRight);
                 signR = proj >= 0f ? 1f : -1f;
                 signL = -signR;
@@ -751,8 +800,8 @@ public sealed class BoneTransformEngine
             // Pass 2: Apply per-bone non-propagating scales, BodyFat anatomy, individual offsets, shoulder arm shifts, & hierarchical scales
             for (int i = 0; i < count; i++)
             {
-                var meta = _boneMeta[i];
-                var m = _scratchMatrices[i];
+                var meta = boneMeta[i];
+                var m = scratchMatrices[i];
 
                 // 2a. Start with non-propagating local scale = (1, 1, 1) and world offset = 0
                 Vector3 localScale = Vector3.one;
@@ -789,7 +838,7 @@ public sealed class BoneTransformEngine
                     int guard = 0;
                     while (cursor >= 0 && cursor < count && guard++ < 64)
                     {
-                        var cm = _boneMeta[cursor];
+                        var cm = boneMeta[cursor];
                         if (cm.IsHierarchicalRoot && !string.IsNullOrEmpty(cm.Name) &&
                             state.BoneTransforms.TryGetValue(cm.Name, out var he) && he != null)
                         {
@@ -798,7 +847,7 @@ public sealed class BoneTransformEngine
                             {
                                 if (!hasHier)
                                 {
-                                    hierPivot = _scratchWorldPos[cursor];
+                                    hierPivot = scratchWorldPos[cursor];
                                     hasHier = true;
                                 }
                                 hierScale *= hs;
@@ -852,12 +901,9 @@ public sealed class BoneTransformEngine
                     m.c3.z = floorPivot.z + (m.c3.z - floorPivot.z) * height;
                 }
 
-                _scratchMatrices[i] = m;
+                scratchMatrices[i] = m;
             }
         }
-
-        _preparedFrame = Time.frameCount;
-        _preparedRig = rig;
     }
 
     private static void ApplyFatToBone(BoneMeta meta, float fat, Vector3 rigForward, ref Vector3 scale, ref Vector3 worldOffset)
@@ -935,8 +981,27 @@ public sealed class BoneTransformEngine
     /// </summary>
     public void InjectScaledBonesIntoKandra(RigManager rigManager)
     {
-        if (rigManager == null || _cachedRig == null || !HasActiveOverrides) return;
-        if (!rigManager.TryGetMemoryRegionFor(_cachedRig, out var region)) return;
+        if (rigManager == null || !HasActiveOverrides) return;
+        if (_previewRig == null) _previewBoneMeta = Array.Empty<BoneMeta>();
+        int primaryStart = 0, primaryLen = 0;
+        bool hasPrimary = false;
+        if (_cachedRig != null && rigManager.TryGetMemoryRegionFor(_cachedRig, out var pReg))
+        {
+            hasPrimary = true;
+            primaryStart = (int)pReg.start;
+            primaryLen = (int)pReg.length;
+        }
+
+        int previewStart = 0, previewLen = 0;
+        bool hasPreview = false;
+        if (_previewRig != null && !RuntimeCompat.Same(_previewRig, _cachedRig) &&
+            rigManager.TryGetMemoryRegionFor(_previewRig, out var pvReg))
+        {
+            hasPreview = true;
+            previewStart = (int)pvReg.start;
+            previewLen = (int)pvReg.length;
+        }
+        if (!hasPrimary && !hasPreview) return;
 
 #if IL2CPP
         // Interop exposes RigManager's private fields as properties
@@ -970,25 +1035,32 @@ public sealed class BoneTransformEngine
         var arr = _refInputBonesArray(rigManager);
 #endif
         if (!arr.IsCreated) return;
-
-        Transform[] bones = _cachedRig.bones;
-        if (bones == null) return;
-
-        // Force fresh computation against latest posed bones this frame
-        _preparedFrame = -1;
-        PrepareFrameMatrices(_cachedRig);
-
-        int start = (int)region.start;
-        int count = Mathf.Min(bones.Length, (int)region.length);
         int limit = Mathf.Min(arr.Length, (int)inFlight);
 
+        if (hasPrimary && _cachedRig.bones != null)
+        {
+            _preparedFrame = -1;
+            PrepareFrameMatrices(_cachedRig);
+            WriteRigMatrices(arr, limit, _cachedRig.bones, _scratchMatrices, primaryStart, primaryLen);
+        }
+
+        if (hasPreview && _previewRig.bones != null)
+        {
+            ComputeRigMatrices(_previewRig, _previewBoneMeta, _previewForwardSign, ref _previewWorldPos, ref _previewMatrices);
+            WriteRigMatrices(arr, limit, _previewRig.bones, _previewMatrices, previewStart, previewLen);
+        }
+    }
+
+    private static void WriteRigMatrices(NativeArray<Bone> arr, int limit, Transform[] bones, float3x4[] matrices, int start, int regionLen)
+    {
+        int count = Mathf.Min(bones.Length, regionLen);
         for (int i = 0; i < count; i++)
         {
             int idx = start + i;
             if (idx < 0 || idx >= limit) break;
             if (bones[i] == null) continue;
             Bone bone = default;
-            bone.boneTransform = _scratchMatrices[i];
+            bone.boneTransform = matrices[i];
             arr[idx] = bone;
         }
     }

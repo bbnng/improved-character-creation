@@ -41,6 +41,19 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(BodyFeatures), nameof(BodyFeatures.Show)),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(BodyFeatures_Show_Postfix)));
 
+        // 3a. Preserve active GeneralBodyState (e.g. prologue Red Death skin) across F8 showracemenu exit (ActualSaveAndClose).
+        //     Vanilla VHeroController.LoadBodyPrefab() calls HeroPerspectiveChanged(), which wipes _bodyState = None.
+        //     Only suppress it during F8 exit (not initial save load, where face RedDeath materials can still be unloaded).
+        TryPatch(harmony,
+            AccessTools.Method(typeof(BodyFeatures), nameof(BodyFeatures.HeroPerspectiveChanged)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(BodyFeatures_HeroPerspectiveChanged_Prefix)));
+
+        // 3a-ii. Safety guard: never let a null material reach KandraRenderer.UseOriginalMaterial(int, Material),
+        //        which would blank the face submesh and throw inside BodyFeatures.ShowTaskInternal before Hair spawns.
+        TryPatch(harmony,
+            AccessTools.Method(typeof(KandraRenderer), nameof(KandraRenderer.UseOriginalMaterial), new[] { typeof(int), typeof(Material) }),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(KandraRenderer_UseOriginalMaterial_Prefix)));
+
         // 3b. Apply full RaceMenu profile (face morphs, sculpts, colors, overlays, body morphs) to Inventory/Sheet previews
         TryPatch(harmony,
             AccessTools.Method(typeof(VHeroRendererBase), nameof(VHeroRendererBase.ShowBody)),
@@ -263,6 +276,62 @@ internal static class HarmonyPatches
         }
     }
 
+    private static FieldInfo _fBodyState;
+    private static FieldInfo _fCustomBodyMaterialsApplied;
+    private static FieldInfo _fOriginalKandraMaterials;
+    private static float _preserveBodyStateUntil;
+
+    private static bool KandraRenderer_UseOriginalMaterial_Prefix(KandraRenderer __instance, int materialIndex, Material newOriginalMaterial)
+    {
+        if (newOriginalMaterial == null)
+        {
+            Plugin.Log.LogWarning($"[BodyState] Skipped null material assignment on '{__instance?.name}' slot {materialIndex}.");
+            return false;
+        }
+        return true;
+    }
+
+    private static bool BodyFeatures_HeroPerspectiveChanged_Prefix(BodyFeatures __instance)
+    {
+        try
+        {
+            if (__instance == null) return true;
+            if (Time.unscaledTime > _preserveBodyStateUntil) return true;
+            var hero = Hero.Current;
+            if (hero == null || !RuntimeCompat.Same(__instance.ParentModel, hero)) return true;
+
+            _preserveBodyStateUntil = 0f;
+
+            _fBodyState ??= RuntimeCompat.Field(typeof(BodyFeatures), "_bodyState");
+            if (_fBodyState == null) return true;
+
+            var rawState = _fBodyState.GetValue(__instance);
+            if (rawState == null || Convert.ToInt32(rawState) == 0) // GeneralBodyState.None
+                return true;
+
+            // Keep _bodyState (e.g. GeneralBodyState.RedDeath) intact across F8 ActualSaveAndClose body reload.
+            // Clear stale original-material entries from the unloaded prefab and reset _customBodyMaterialsApplied so
+            // Show() re-applies the state materials cleanly onto the newly instantiated body prefab.
+            _fCustomBodyMaterialsApplied ??= RuntimeCompat.Field(typeof(BodyFeatures), "_customBodyMaterialsApplied");
+            _fOriginalKandraMaterials ??= RuntimeCompat.Field(typeof(BodyFeatures), "_originalKandraMaterials");
+
+            var origList = _fOriginalKandraMaterials?.GetValue(__instance);
+            origList?.GetType().GetMethod("Clear", Type.EmptyTypes)?.Invoke(origList, null);
+
+            var go = __instance.SafeGameObject;
+            bool hasMarkers = go != null && go.GetComponentInChildren<RenderersMarkers>(true) != null;
+            if (_fCustomBodyMaterialsApplied != null)
+                _fCustomBodyMaterialsApplied.SetValue(__instance, !hasMarkers);
+
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.BodyFeatures.HeroPerspectiveChanged] {ex.Message}");
+            return true;
+        }
+    }
+
     private static void BodyFeatures_Show_Postfix(BodyFeatures __instance)
     {
         try
@@ -482,6 +551,8 @@ internal static class HarmonyPatches
     {
         try
         {
+            // Preserve active prologue GeneralBodyState (e.g. Red Death) across ActualSaveAndClose's TryReloadBodyWithEquips()
+            _preserveBodyStateUntil = Time.unscaledTime + 6f;
             Plugin.Sculpt.SyncDeltasToActiveState();
             Plugin.Applier.CaptureVanillaSelections(Plugin.Target, Plugin.ActiveState);
             Plugin.Applier.SaveCurrentToCoSave();

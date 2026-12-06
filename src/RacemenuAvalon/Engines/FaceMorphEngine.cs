@@ -2403,6 +2403,9 @@ public sealed unsafe class FaceMorphEngine
         if (_boundRoot == ctx.RootObject && _boundRig == ctx.Rig && _boundSignature == sig && _headMesh != null)
             return true;
 
+        var prevRoot = _boundRoot;
+        bool sameRoot = prevRoot != null && RuntimeCompat.Same(prevRoot, ctx.RootObject);
+
         var previous = new List<FaceMeshData>(_meshes);
         _meshes.Clear();
         _byName.Clear();
@@ -2463,13 +2466,17 @@ public sealed unsafe class FaceMorphEngine
             }
         }
 
-        // Restore any dropped meshes (e.g. unequipped hair/beard/eyebrow) back to vanilla
-        foreach (var old in previous)
+        // Restore any dropped meshes on the SAME character (e.g. unequipped hair/beard/eyebrow) back to vanilla.
+        // Switching between different character roots (world Hero <-> Inventory preview) must leave the other root's GPU morphs intact.
+        if (sameRoot)
         {
-            if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
-            KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "FaceMorph");
-            old.HasUploadedNonZero = false;
-            _sessionTouched.Remove(old.Mesh.Name);
+            foreach (var old in previous)
+            {
+                if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
+                KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "FaceMorph");
+                old.HasUploadedNonZero = false;
+                _sessionTouched.Remove(old.Mesh.Name);
+            }
         }
 
         if (!BuildCanonicalHeadSpace(ctx, ctx.Rig))

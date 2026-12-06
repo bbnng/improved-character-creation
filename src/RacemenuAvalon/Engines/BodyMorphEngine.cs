@@ -1443,12 +1443,41 @@ public sealed unsafe class BodyMorphEngine
                ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth");
     }
 
+    /// <summary>
+    /// True when the primary body skin mesh on <paramref name="ctx"/> is not yet cached in KandraGpu.
+    /// Ignores excluded head/hair/eye meshes and unmorphed accessories so preview/world watchers never spin.
+    /// </summary>
+    public static bool IsPrimaryBodyMeshUncached(TargetContext ctx, KandraRenderer head)
+    {
+        if (ctx?.Renderers == null) return false;
+        KandraMesh bodyMesh = null;
+        int bestScore = -1;
+        var headMesh = head?.rendererData.mesh;
+        foreach (var r in ctx.Renderers)
+        {
+            if (r == null || r == head || r.rendererData.mesh == null) continue;
+            var m = r.rendererData.mesh;
+            if (m == headMesh || IsExcludedMeshName(m.Name)) continue;
+            string ml = (m.Name ?? "").ToLowerInvariant();
+            int score = (ml.Contains("body") ? 1000000 : 0) + Mathf.Min(m.vertexCount, 999999);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bodyMesh = m;
+            }
+        }
+        return bodyMesh != null && !KandraGpu.IsCached(bodyMesh);
+    }
+
     private bool EnsureBound(TargetContext ctx)
     {
         if (ctx.RootObject == null || ctx.Rig == null) return false;
         int sig = ComputeRendererSignature(ctx);
         if (_boundRoot == ctx.RootObject && _boundRig == ctx.Rig && _boundSignature == sig && _meshes.Count > 0)
             return true;
+
+        var prevRoot = _boundRoot;
+        bool sameRoot = prevRoot != null && RuntimeCompat.Same(prevRoot, ctx.RootObject);
 
         var previous = new List<MorphableMesh>(_meshes);
         _meshes.Clear();
@@ -1484,13 +1513,30 @@ public sealed unsafe class BodyMorphEngine
             }
         }
 
-        // Meshes dropped by this rebind (e.g. unequipped clothing) go back to vanilla so nothing stays deformed
-        foreach (var old in previous)
+        // Meshes dropped by a rebind on the SAME character (e.g. unequipped clothing) go back to vanilla so nothing stays
+        // deformed. When switching between DIFFERENT roots (e.g. in-world Hero <-> Inventory/Character Sheet HeroRenderer
+        // preview, which use distinct KandraMesh assets), keep the other character's GPU morphs intact!
+        if (sameRoot)
         {
-            if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
-            KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "BodyMorph");
-            old.HasUploadedNonZero = false;
-            _sessionTouched.Remove(old.Mesh.Name);
+            foreach (var old in previous)
+            {
+                if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
+                KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "BodyMorph");
+                old.HasUploadedNonZero = false;
+                _sessionTouched.Remove(old.Mesh.Name);
+            }
+        }
+
+        // Carry HasUploadedNonZero over when re-binding a mesh already touched this session so resetting sliders to 0 still
+        // restores vanilla vertices cleanly.
+        foreach (var mm in _meshes)
+        {
+            string n = mm.Mesh.Name;
+            if (_sessionTouched.TryGetValue(n, out var touched) && touched.HasUploadedNonZero)
+            {
+                mm.HasUploadedNonZero = true;
+                _sessionTouched[n] = mm;
+            }
         }
 
         if (_meshes.Count == 0)

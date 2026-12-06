@@ -141,14 +141,17 @@ public sealed class HeroApplier
                 int sig = ComputeTargetSignature(curCtx);
                 bool sigChanged = sig != _lastAppliedSignature;
                 bool headNeedsGpu = false;
-                if (!sigChanged && NeedsHeadGpu(state))
+                bool bodyNeedsGpu = false;
+                if (!sigChanged)
                 {
                     var head = curCtx.FindHeadRenderer();
-                    if (head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
+                    if (NeedsHeadGpu(state) && head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
                         headNeedsGpu = true;
+                    if (HasActiveBodyMorphs(state) && Engines.BodyMorphEngine.IsPrimaryBodyMeshUncached(curCtx, head))
+                        bodyNeedsGpu = true;
                 }
 
-                if (sigChanged || headNeedsGpu)
+                if (sigChanged || headNeedsGpu || bodyNeedsGpu)
                 {
                     RequestApplyWhenReady(0f);
                     return;
@@ -171,6 +174,7 @@ public sealed class HeroApplier
             {
                 _lastPreviewId = 0;
                 _lastPreviewSig = 0;
+                Plugin.Bones?.ClearPreviewRig();
                 return;
             }
 
@@ -187,15 +191,11 @@ public sealed class HeroApplier
 
             int pid = pCtx.RootObject.GetInstanceID();
             int psig = ComputeTargetSignature(pCtx);
-            bool headNeedsGpu = false;
-            if (NeedsHeadGpu(state))
-            {
-                var head = pCtx.FindHeadRenderer();
-                if (head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
-                    headNeedsGpu = true;
-            }
+            var head = pCtx.FindHeadRenderer();
+            bool headNeedsGpu = NeedsHeadGpu(state) && head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh);
+            bool bodyNeedsGpu = HasActiveBodyMorphs(state) && Engines.BodyMorphEngine.IsPrimaryBodyMeshUncached(pCtx, head);
 
-            if (pid != _lastPreviewId || psig != _lastPreviewSig || headNeedsGpu)
+            if (pid != _lastPreviewId || psig != _lastPreviewSig || headNeedsGpu || bodyNeedsGpu)
             {
                 _lastPreviewId = pid;
                 _lastPreviewSig = psig;
@@ -450,9 +450,10 @@ public sealed class HeroApplier
             ctx = TargetContext.FromBodyFeatures(previewFeatures);
             if (ctx == null || !ctx.IsValid) return;
 
-            // 1. Per-instance CPU/material overrides (morph weights, body fat, custom assets, colors, overlays)
+            // 1. Per-instance CPU/material overrides (morph weights, body fat, bone rig, custom assets, colors, overlays)
             Plugin.Morphs.ApplyAllToRoot(ctx.RootObject, state);
             Plugin.Bones.ApplyBodyFatBlendshape(ctx, state.BodyFat);
+            Plugin.Bones.SetPreviewRig(ctx);
             Plugin.Assets.ApplySelectedToPreview(ctx, state);
             Plugin.Colors.ApplyAll(ctx, state.Colors);
             if (state.FaceOverlays.Count > 0 || state.BodyOverlays.Count > 0)
@@ -463,7 +464,7 @@ public sealed class HeroApplier
             var headMesh = head?.rendererData.mesh;
             bool needSculpt = Engines.SculptEngine.HasAnySculptDeltas(state) && headMesh != null && !Engines.KandraGpu.IsCached(headMesh);
             bool needFace = HasActiveFaceMorphs(state) && headMesh != null && !Engines.KandraGpu.IsCached(headMesh);
-            bool needBody = HasActiveBodyMorphs(state) && HasUncachedBodyMesh(ctx, head);
+            bool needBody = HasActiveBodyMorphs(state) && Engines.BodyMorphEngine.IsPrimaryBodyMeshUncached(ctx, head);
 
             if (needSculpt)
                 Plugin.Sculpt.ApplyStateToTarget(ctx, state);
@@ -508,17 +509,6 @@ public sealed class HeroApplier
         {
             foreach (var kv in state.MuscleMorphs)
                 if (kv.Value != null && !kv.Value.IsIdentity) return true;
-        }
-        return false;
-    }
-
-    private static bool HasUncachedBodyMesh(TargetContext ctx, KandraRenderer head)
-    {
-        if (ctx?.Renderers == null) return false;
-        foreach (var r in ctx.Renderers)
-        {
-            if (r == null || r == head || r.rendererData.mesh == null) continue;
-            if (!Engines.KandraGpu.IsCached(r.rendererData.mesh)) return true;
         }
         return false;
     }
