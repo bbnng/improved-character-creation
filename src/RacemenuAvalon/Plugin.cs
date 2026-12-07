@@ -24,8 +24,8 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "com.racemenu.avalon";
     public const string PluginName = "RaceMenu Avalon";
-    public const string PluginVersion = "0.8.2";
-    public const string DisplayVersion = "b0.8.2";
+    public const string PluginVersion = "0.8.3";
+    public const string DisplayVersion = "b0.8.3";
 
     public static Plugin Instance { get; private set; }
 #if IL2CPP
@@ -96,6 +96,7 @@ public sealed class Plugin : BaseUnityPlugin
         Presets = new PresetManager(Path.Combine(PluginDir, "Presets"), Path.Combine(PluginDir, "Sculpts"));
         CoSave = new CoSaveManager(Path.Combine(PluginDir, "CoSaves"));
         Applier = new HeroApplier();
+        MeshIsolation.IsolationCompleted += Applier.OnRendererIsolated;
         NativeUI = new NativeRaceMenuHost();
 
         Assets.ScanDiskAssets();
@@ -172,28 +173,28 @@ public sealed class RaceMenuHostBehaviour : MonoBehaviour
     public RaceMenuHostBehaviour(IntPtr ptr) : base(ptr) { }
 #endif
 
+    private static void SafeStep(string tag, Action action)
+    {
+        try { action(); }
+        catch (Exception ex) { Plugin.Log.LogError($"[Host.Update.{tag}] {ex}"); }
+    }
+
     private void Update()
     {
-        try
-        {
 #if IL2CPP
-            Cysharp.Threading.Tasks.UniTaskShim.Tick(); // resumes our async methods on the main thread
+        SafeStep("UniTask", Cysharp.Threading.Tasks.UniTaskShim.Tick);
 #endif
-            if (Input.GetKeyDown(Plugin.ToggleHotkey.Value))
-            {
-                Plugin.NativeUI.ToggleShowRaceMenu();
-            }
-
-            Plugin.NativeUI.Update();
-            Plugin.Sculpt.Update();
-            Plugin.NativeUI.UpdateSculptModeHud();
-            Plugin.Applier.UpdateDeferredReapply();
-            KandraGpu.Tick();
-        }
-        catch (Exception ex)
+        SafeStep("MeshIsolation", MeshIsolation.Tick);
+        SafeStep("Hotkey", () =>
         {
-            Plugin.Log.LogError($"[Host.Update] {ex}");
-        }
+            if (Input.GetKeyDown(Plugin.ToggleHotkey.Value))
+                Plugin.NativeUI.ToggleShowRaceMenu();
+        });
+        SafeStep("NativeUI", Plugin.NativeUI.Update);
+        SafeStep("Sculpt", Plugin.Sculpt.Update);
+        SafeStep("SculptHud", Plugin.NativeUI.UpdateSculptModeHud);
+        SafeStep("Applier", Plugin.Applier.UpdateDeferredReapply);
+        SafeStep("KandraGpu", KandraGpu.Tick);
     }
 
     private void LateUpdate()

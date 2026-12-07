@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Awaken.TG.MVC;
+using Awaken.TG.MVC.UI.Handlers.States;
 using Awaken.TG.Main.Character.Features;
 using Awaken.TG.Main.Fights.NPCs;
 using Awaken.TG.Main.Heroes;
@@ -9,6 +10,7 @@ using Awaken.TG.Main.Heroes.CharacterCreators;
 using Awaken.TG.Main.Heroes.CharacterCreators.Parts;
 using Awaken.TG.Main.UI.Components;
 using Awaken.TG.Main.UI.RawImageRendering;
+using Awaken.TG.Main.UI.TitleScreen.Loading;
 using Awaken.TG.Main.Utility.UI;
 using Cysharp.Threading.Tasks;
 using HarmonyLib;
@@ -37,6 +39,8 @@ public sealed class NativeRaceMenuHost
 {
     public bool IsAttached => _creatorView != null && _overlayRoot != null;
     public bool IsOpen => IsAttached;
+    /// <summary>The Character Creator preview body is (re)loading; the ready step in Update applies the profile once it is live.</summary>
+    public bool IsWaitingForPreviewBody => _waitingForPreviewBody || _pendingVanillaSnapshotRefresh;
     public CharacterCreator ActiveCreatorModel => _creatorModel;
     public CustomCreatorTab ActiveCustomTab { get; private set; } = CustomCreatorTab.None;
     public bool IsActiveSculptMode => ActiveCustomTab == CustomCreatorTab.Sculpt && _activeSculptMode;
@@ -178,6 +182,7 @@ public sealed class NativeRaceMenuHost
             bool isMidGameShowRaceMenu = _fOnlyCharacterPanel?.GetValue(creator) is bool onlyPanel && onlyPanel;
             if (!isMidGameShowRaceMenu)
             {
+                Plugin.CoSave.ResetKeys(); // never overwrite any previously loaded save's co-save on New Game
                 Plugin.ActiveState = new RaceMenuState();
                 Plugin.BodyMorphs.ResetSessionState();
                 Plugin.Sculpt.ResetSessionState();
@@ -234,6 +239,7 @@ public sealed class NativeRaceMenuHost
             _suppressedCreator = _creatorModel;
 
         SetActiveSculptMode(false);
+        _menuAutoScroll.Reset();
         RestoreSystemCursor();
         Plugin.Sculpt.SculptModeActive = false;
         _waitingForPreviewBody = false;
@@ -2098,8 +2104,11 @@ public sealed class NativeRaceMenuHost
             var hr = _creatorModel?.HeroRenderer;
             _fChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             bool changing = _fChangingLock?.GetValue(_creatorModel) is bool lockVal && lockVal;
+            // The preview shares its KandraMesh assets with NPCs: give it private copies (MeshIsolation) before any
+            // sculpt / face / body slider can write vertices, so the first edit never flickers or leaks.
             bool ready = hr != null && !hr.IsLoading && !changing && _creatorModel.DisplayFeatures?.SafeGameObject != null
-                         && Plugin.Target.Refresh() && Plugin.Target.FindHeadRenderer() != null;
+                         && Plugin.Target.Refresh() && Plugin.Target.FindHeadRenderer() != null
+                         && Engines.MeshIsolation.EnsureIsolated(Plugin.Target.Renderers);
             if (ready)
             {
                 bool wasPresetChange = _pendingVanillaSnapshotRefresh;
@@ -2198,16 +2207,28 @@ public sealed class NativeRaceMenuHost
         var existing = World.Any<CharacterCreator>();
         if (existing != null && !existing.HasBeenDiscarded)
         {
+            // Ignore double-F8 while SaveAndClose is already running, and never force-close the New Game creator via F8
+            if (RuntimeCompat.Same(existing, _suppressedCreator)) return;
+            _fOnlyCharacterPanel ??= RuntimeCompat.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
+            bool isMidGame = _fOnlyCharacterPanel?.GetValue(existing) is bool onlyPanel && onlyPanel;
+            if (!isMidGame) return;
+            _suppressedCreator = existing;
             existing.SaveAndClose();
             return;
         }
 
+        if (LoadingScreenUI.IsLoading) return;
+
         var hero = Hero.Current;
-        if (hero == null || hero.HasBeenDiscarded)
+        if (hero == null || hero.HasBeenDiscarded || !hero.IsAlive)
         {
-            Plugin.Log.LogWarning("[RaceMenu] Cannot open showracemenu: no active Hero in world.");
+            Plugin.Log.LogWarning("[RaceMenu] Cannot open showracemenu: no live Hero in world.");
             return;
         }
+
+        var uiState = UIStateStack.Instance?.State;
+        if (uiState != null && !uiState.IsMapInteractive)
+            return;
 
         try
         {

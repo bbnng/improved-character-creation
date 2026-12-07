@@ -196,8 +196,9 @@ public sealed unsafe class BodyMorphEngine
 
     private readonly List<MorphableMesh> _meshes = new List<MorphableMesh>();
     private readonly Dictionary<string, MorphableMesh> _byName = new Dictionary<string, MorphableMesh>(StringComparer.Ordinal);
-    // Persists across gender swaps so outgoing Male/Female GPU vertex buffers are ALWAYS cleanly restorable!
-    private readonly Dictionary<string, MorphableMesh> _sessionTouched = new Dictionary<string, MorphableMesh>(StringComparer.Ordinal);
+    // Persists across gender swaps / character switches so outgoing GPU vertex buffers are ALWAYS cleanly restorable!
+    // Keyed by KandraMesh instance id so Hero and Inventory/CC Preview clones (same Mesh.Name) never overwrite each other.
+    private readonly Dictionary<int, MorphableMesh> _sessionTouched = new Dictionary<int, MorphableMesh>();
     private GameObject _boundRoot;
     private KandraRig _boundRig;
     private int _boundSignature;
@@ -384,8 +385,8 @@ public sealed unsafe class BodyMorphEngine
         KandraGpu.Upload(mm.Mesh, mm.FinalPositions, mm.FinalNormals, mm.BaseTangents, vc, !any, "BodyMorph");
         mm.BodyHasMorph = bodyHasMorph;
         mm.HasUploadedNonZero = bodyHasMorph || headNonZero;
-        if (mm.HasUploadedNonZero)
-            _sessionTouched[mm.Mesh.Name] = mm;
+        if (mm.HasUploadedNonZero && mm.Mesh != null)
+            _sessionTouched[mm.Mesh.GetInstanceID()] = mm;
     }
 
     public void ApplyAll(TargetContext ctx, RaceMenuState state)
@@ -1881,6 +1882,7 @@ public sealed unsafe class BodyMorphEngine
     {
         if (ctx?.Renderers == null) return false;
         KandraMesh bodyMesh = null;
+        KandraRenderer bodyRenderer = null;
         int bestScore = -1;
         var headMesh = head?.rendererData.mesh;
         foreach (var r in ctx.Renderers)
@@ -1894,9 +1896,11 @@ public sealed unsafe class BodyMorphEngine
             {
                 bestScore = score;
                 bodyMesh = m;
+                bodyRenderer = r;
             }
         }
-        return bodyMesh != null && !KandraGpu.IsCached(bodyMesh);
+        // A mesh whose isolation was refused is never written, so it can never become cached: do not keep asking
+        return bodyMesh != null && !KandraGpu.IsCached(bodyMesh) && !MeshIsolation.IsRefused(bodyRenderer);
     }
 
     private bool EnsureBound(TargetContext ctx)
@@ -1905,6 +1909,12 @@ public sealed unsafe class BodyMorphEngine
         int sig = ComputeRendererSignature(ctx);
         if (_boundRoot == ctx.RootObject && _boundRig == ctx.Rig && _boundSignature == sig && _meshes.Count > 0)
             return true;
+
+        // Give this character private mesh copies before binding, so our GPU writes never reach NPCs sharing the assets.
+        // While Kandra releases a registered renderer this returns false; MeshIsolation.IsolationCompleted re-applies.
+        if (!MeshIsolation.EnsureIsolated(ctx.Renderers))
+            return false;
+        sig = ComputeRendererSignature(ctx); // renderers may have just switched to their copies
 
         var prevRoot = _boundRoot;
         bool sameRoot = prevRoot != null && RuntimeCompat.Same(prevRoot, ctx.RootObject);
@@ -1930,18 +1940,21 @@ public sealed unsafe class BodyMorphEngine
 
         var headRenderer = ctx.FindHeadRenderer();
         var headMesh = headRenderer != null ? headRenderer.rendererData.mesh : null;
+        var boundMeshIds = new HashSet<int>();
 
         foreach (var r in ctx.Renderers)
         {
             if (r == null || r == headRenderer || r.rendererData.mesh == null) continue;
             var mesh = r.rendererData.mesh;
-            if (mesh == headMesh || _byName.ContainsKey(mesh.Name) || IsExcludedMeshName(mesh.Name)) continue;
+            if (mesh == headMesh || IsExcludedMeshName(mesh.Name)) continue;
+            if (!boundMeshIds.Add(mesh.GetInstanceID())) continue;
 
             var mm = LoadMorphableMesh(mgr, r, mesh);
             if (mm != null)
             {
                 _meshes.Add(mm);
-                _byName[mesh.Name] = mm;
+                if (!_byName.ContainsKey(mesh.Name))
+                    _byName[mesh.Name] = mm;
             }
         }
 
@@ -1952,10 +1965,21 @@ public sealed unsafe class BodyMorphEngine
         {
             foreach (var old in previous)
             {
-                if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
+                if (old.Mesh == null || !old.HasUploadedNonZero) continue;
+                int oldId = old.Mesh.GetInstanceID();
+                bool stillBound = false;
+                for (int i = 0; i < _meshes.Count; i++)
+                {
+                    if (_meshes[i].Mesh != null && _meshes[i].Mesh.GetInstanceID() == oldId)
+                    {
+                        stillBound = true;
+                        break;
+                    }
+                }
+                if (stillBound) continue;
                 KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "BodyMorph");
                 old.HasUploadedNonZero = false;
-                _sessionTouched.Remove(old.Mesh.Name);
+                _sessionTouched.Remove(oldId);
             }
         }
 
@@ -1963,11 +1987,12 @@ public sealed unsafe class BodyMorphEngine
         // restores vanilla vertices cleanly.
         foreach (var mm in _meshes)
         {
-            string n = mm.Mesh.Name;
-            if (_sessionTouched.TryGetValue(n, out var touched) && touched.HasUploadedNonZero)
+            if (mm.Mesh == null) continue;
+            int id = mm.Mesh.GetInstanceID();
+            if (_sessionTouched.TryGetValue(id, out var touched) && touched.HasUploadedNonZero)
             {
                 mm.HasUploadedNonZero = true;
-                _sessionTouched[n] = mm;
+                _sessionTouched[id] = mm;
             }
         }
 
@@ -2507,9 +2532,6 @@ public sealed unsafe class BodyMorphEngine
         try
         {
             r.EnsureInitialized();
-            var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
-            var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
-            if (!rawBytes.IsValid || !rawIndices.IsValid) return null;
 
             var rig = r.rendererData.rig;
             var usedBones = r.rendererData.bones;

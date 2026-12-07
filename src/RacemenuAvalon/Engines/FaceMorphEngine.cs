@@ -220,7 +220,7 @@ public sealed unsafe class FaceMorphEngine
 
     private readonly List<FaceMeshData> _meshes = new List<FaceMeshData>();
     private readonly Dictionary<string, FaceMeshData> _byName = new Dictionary<string, FaceMeshData>(StringComparer.Ordinal);
-    private readonly Dictionary<string, FaceMeshData> _sessionTouched = new Dictionary<string, FaceMeshData>(StringComparer.Ordinal);
+    private readonly Dictionary<int, FaceMeshData> _sessionTouched = new Dictionary<int, FaceMeshData>();
 
     private GameObject _boundRoot;
     private KandraRig _boundRig;
@@ -699,8 +699,8 @@ public sealed unsafe class FaceMorphEngine
             bool pristine = !meshHasMorph && !sculptNonZero;
             KandraGpu.Upload(fm.Mesh, fm.FinalPositions, fm.FinalNormals, fm.FinalTangents, vc, pristine, "FaceMorph");
             fm.HasUploadedNonZero = meshHasMorph;
-            if (meshHasMorph)
-                _sessionTouched[fm.Mesh.Name] = fm;
+            if (meshHasMorph && fm.Mesh != null)
+                _sessionTouched[fm.Mesh.GetInstanceID()] = fm;
         }
 
         // The body mesh's half of the skull takes the same skull fields (no split along the face/body seam)
@@ -2403,6 +2403,11 @@ public sealed unsafe class FaceMorphEngine
         if (_boundRoot == ctx.RootObject && _boundRig == ctx.Rig && _boundSignature == sig && _headMesh != null)
             return true;
 
+        // Private mesh copies first (see BodyMorphEngine.EnsureBound): never deform a mesh NPCs share.
+        if (!MeshIsolation.EnsureIsolated(ctx.Renderers))
+            return false;
+        sig = ComputeHeadSignature(ctx); // renderers may have just switched to their copies
+
         var prevRoot = _boundRoot;
         bool sameRoot = prevRoot != null && RuntimeCompat.Same(prevRoot, ctx.RootObject);
 
@@ -2449,11 +2454,12 @@ public sealed unsafe class FaceMorphEngine
             }
         }
 
+        var boundMeshIds = new HashSet<int> { headData.Mesh.GetInstanceID() };
         foreach (var r in ctx.Renderers)
         {
             if (r == null || r == headRenderer || r.rendererData.mesh == null) continue;
             var mesh = r.rendererData.mesh;
-            if (_byName.ContainsKey(mesh.Name)) continue;
+            if (!boundMeshIds.Add(mesh.GetInstanceID())) continue;
 
             if (!TryClassifyCompanionMesh(r, mesh, markerByRenderer, out VertKind compKind))
                 continue;
@@ -2462,7 +2468,8 @@ public sealed unsafe class FaceMorphEngine
             if (fm != null)
             {
                 _meshes.Add(fm);
-                _byName[fm.Mesh.Name] = fm;
+                if (!_byName.ContainsKey(fm.Mesh.Name))
+                    _byName[fm.Mesh.Name] = fm;
             }
         }
 
@@ -2472,10 +2479,21 @@ public sealed unsafe class FaceMorphEngine
         {
             foreach (var old in previous)
             {
-                if (old.Mesh == null || _byName.ContainsKey(old.Mesh.Name) || !old.HasUploadedNonZero) continue;
+                if (old.Mesh == null || !old.HasUploadedNonZero) continue;
+                int oldId = old.Mesh.GetInstanceID();
+                bool stillBound = false;
+                for (int i = 0; i < _meshes.Count; i++)
+                {
+                    if (_meshes[i].Mesh != null && _meshes[i].Mesh.GetInstanceID() == oldId)
+                    {
+                        stillBound = true;
+                        break;
+                    }
+                }
+                if (stillBound) continue;
                 KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "FaceMorph");
                 old.HasUploadedNonZero = false;
-                _sessionTouched.Remove(old.Mesh.Name);
+                _sessionTouched.Remove(oldId);
             }
         }
 
@@ -2494,13 +2512,14 @@ public sealed unsafe class FaceMorphEngine
         // as "already pristine" once all sliders are 0 and the old morph stayed stuck on screen. Carry the dirty flag over.
         foreach (var fm in _meshes)
         {
-            string n = fm.Mesh.Name;
-            bool wasDirty = _sessionTouched.TryGetValue(n, out var touched) && touched.HasUploadedNonZero;
+            if (fm.Mesh == null) continue;
+            int id = fm.Mesh.GetInstanceID();
+            bool wasDirty = _sessionTouched.TryGetValue(id, out var touched) && touched.HasUploadedNonZero;
             if (!wasDirty)
             {
                 foreach (var old in previous)
                 {
-                    if (old.Mesh != null && old.HasUploadedNonZero && string.Equals(old.Mesh.Name, n, StringComparison.Ordinal))
+                    if (old.Mesh != null && old.HasUploadedNonZero && old.Mesh.GetInstanceID() == id)
                     {
                         wasDirty = true;
                         break;
@@ -2510,7 +2529,7 @@ public sealed unsafe class FaceMorphEngine
             if (wasDirty)
             {
                 fm.HasUploadedNonZero = true;
-                _sessionTouched[n] = fm;
+                _sessionTouched[id] = fm;
             }
         }
 
@@ -2577,10 +2596,6 @@ public sealed unsafe class FaceMorphEngine
         try
         {
             var mesh = r.rendererData.mesh;
-            var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
-            var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
-            if (!rawBytes.IsValid || !rawIndices.IsValid) return null;
-
             var data = KandraMeshBlob.Load(mesh);
             if (data == null) return null;
             int vc = mesh.vertexCount;
@@ -3113,8 +3128,6 @@ public sealed unsafe class FaceMorphEngine
             }
             if (sharedBone < 0) continue;
 
-            var rawBytes = mgr.StreamingManager.LoadMeshData(bMesh);
-            if (!rawBytes.IsValid) continue;
             var data = KandraMeshBlob.Load(bMesh);
             if (data == null) continue;
 

@@ -33,6 +33,26 @@ public static class HeadBindingCache
     private static readonly Dictionary<KandraMesh, HeadBinding> HeadCache = new Dictionary<KandraMesh, HeadBinding>();
     private static readonly Dictionary<KandraMesh, HeadReference> BodyCache = new Dictionary<KandraMesh, HeadReference>();
 
+    /// <summary>Drops the cached geometry of a mesh (a released MeshIsolation copy) and of any destroyed mesh.</summary>
+    public static void Forget(int meshInstanceId)
+    {
+        ForgetIn(HeadCache, meshInstanceId);
+        ForgetIn(BodyCache, meshInstanceId);
+    }
+
+    private static void ForgetIn<T>(Dictionary<KandraMesh, T> cache, int meshInstanceId)
+    {
+        if (cache.Count == 0) return;
+        List<KandraMesh> drop = null;
+        foreach (var key in cache.Keys)
+        {
+            if (key == null || key.GetInstanceID() == meshInstanceId)
+                (drop ??= new List<KandraMesh>()).Add(key);
+        }
+        if (drop == null) return;
+        foreach (var key in drop) cache.Remove(key);
+    }
+
     public static Matrix4x4 ToMatrix(in float3x4 m)
     {
         var r = Matrix4x4.identity;
@@ -82,9 +102,6 @@ public static class HeadBindingCache
         var mgr = KandraRendererManager.Instance;
         var mesh = r?.rendererData.mesh;
         if (mgr?.StreamingManager == null || mesh == null) return null;
-        var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
-        var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
-        if (!rawBytes.IsValid || !rawIndices.IsValid) return null;
         var data = KandraMeshBlob.Load(mesh);
         if (data == null) return null;
         int vc = mesh.vertexCount;
@@ -195,10 +212,10 @@ public static class HeadBindingCache
             var mgr = KandraRendererManager.Instance;
             int bsCount = mesh?.blendshapesNames?.Length ?? 0;
             if (mgr?.StreamingManager == null || bsCount == 0 || headIdx == null) return Array.Empty<Vector3[]>();
-            var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
-            if (!rawBytes.IsValid) return Array.Empty<Vector3[]>();
+            var blob = KandraMeshBlob.Load(mesh, withBlendshapes: true);
+            if (blob == null) return Array.Empty<Vector3[]>();
             var result = new Vector3[bsCount][];
-            var bsArray = KandraMeshBlob.Load(mesh, withBlendshapes: true)?.Blendshapes ?? Array.Empty<PackedBlendshapeDatum[]>();
+            var bsArray = blob.Blendshapes ?? Array.Empty<PackedBlendshapeDatum[]>();
             try
             {
                 for (uint s = 0; s < bsArray.Length && s < bsCount; s++)

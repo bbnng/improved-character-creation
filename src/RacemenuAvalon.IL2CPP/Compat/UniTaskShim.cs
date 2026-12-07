@@ -190,8 +190,8 @@ namespace Cysharp.Threading.Tasks
             internal Awaiter(ShimPromise p) { _p = p; }
             public bool IsCompleted => _p == null || _p.IsCompleted;
             public void GetResult() => _p?.ThrowIfFailed();
-            public void OnCompleted(Action continuation) => _p.OnCompleted(continuation);
-            public void UnsafeOnCompleted(Action continuation) => _p.OnCompleted(continuation);
+            public void OnCompleted(Action continuation) { if (_p == null) continuation?.Invoke(); else _p.OnCompleted(continuation); }
+            public void UnsafeOnCompleted(Action continuation) { if (_p == null) continuation?.Invoke(); else _p.OnCompleted(continuation); }
         }
     }
 
@@ -235,8 +235,8 @@ namespace Cysharp.Threading.Tasks
                 _p.ThrowIfFailed();
                 return _p.Result;
             }
-            public void OnCompleted(Action continuation) => _p.OnCompleted(continuation);
-            public void UnsafeOnCompleted(Action continuation) => _p.OnCompleted(continuation);
+            public void OnCompleted(Action continuation) { if (_p == null) continuation?.Invoke(); else _p.OnCompleted(continuation); }
+            public void UnsafeOnCompleted(Action continuation) { if (_p == null) continuation?.Invoke(); else _p.OnCompleted(continuation); }
         }
     }
 

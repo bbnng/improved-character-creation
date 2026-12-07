@@ -34,15 +34,32 @@ public sealed unsafe class KandraMeshBlob
         var mgr = KandraRendererManager.Instance;
         if (mgr == null || mgr.StreamingManager == null) return null;
 
-        var raw = mgr.StreamingManager.LoadMeshData(mesh);
+        // Read disk data via the original shared asset (same .mdkandra/.ixkandra file as any MeshIsolation clone)
+        // so we never collide with a freshly queued clone's in-flight StreamingManager async read.
+        var diskMesh = MeshIsolation.GetSource(mesh);
+        var raw = mgr.StreamingManager.LoadMeshData(diskMesh);
         byte* p = raw.Ptr;
         if (p == null) return null;
-        var rawIdx = mgr.StreamingManager.LoadIndicesData(mesh);
+        var rawIdx = mgr.StreamingManager.LoadIndicesData(diskMesh);
         ushort* ip = rawIdx.Ptr;
         int idxLen = (int)rawIdx.Length;
 
         int vc = mesh.vertexCount;
         int bc = mesh.bindposesCount;
+        int sc = withBlendshapes && mesh.blendshapesNames != null ? mesh.blendshapesNames.Length : 0;
+        if (vc < 0 || bc < 0 || sc < 0) return null;
+
+        long expectedBytes = (long)vc * (sizeof(CompressedVertex) + sizeof(AdditionalVertexData) + sizeof(PackedBonesWeights))
+                           + (long)bc * sizeof(float3x4)
+                           + (long)sc * vc * sizeof(PackedBlendshapeDatum);
+        if ((long)raw.Length < expectedBytes)
+        {
+            Plugin.Log.LogWarning($"[KandraMeshBlob] Truncated mesh data for '{mesh.Name}': got {raw.Length} bytes, expected >= {expectedBytes}.");
+            return null;
+        }
+        if (ip != null && idxLen < 0)
+            return null;
+
         var blob = new KandraMeshBlob { VertexCount = vc, BindposeCount = bc };
 
         blob.Vertices = Copy<CompressedVertex>(p, vc);
@@ -56,7 +73,6 @@ public sealed unsafe class KandraMeshBlob
 
         if (withBlendshapes)
         {
-            int sc = mesh.blendshapesNames != null ? mesh.blendshapesNames.Length : 0;
             blob.Blendshapes = new PackedBlendshapeDatum[sc][];
             for (int s = 0; s < sc; s++)
             {

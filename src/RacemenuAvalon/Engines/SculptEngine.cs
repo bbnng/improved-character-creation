@@ -420,15 +420,19 @@ return Affine.Mul(in a, in b);
     {
         try
         {
-            var mesh = renderer.rendererData.mesh;
+            if (renderer == null) return false;
+            // Private mesh copies first (head + the companion body picked below): sculpts must never reach NPCs sharing
+            // the assets. While Kandra releases a registered renderer this fails; MeshIsolation.IsolationCompleted re-applies.
+            bool isolated = MeshIsolation.EnsureIsolated(renderer) != MeshIsolation.State.Pending;
+            if (ctx?.Renderers != null)
+                isolated &= MeshIsolation.EnsureIsolated(ctx.Renderers);
+            if (!isolated) return false;
+
+            var mesh = renderer.rendererData.mesh; // read after isolation: the renderer may have just switched to its copy
             if (mesh == null) return false;
 
             var mgr = KandraRendererManager.Instance;
             if (mgr == null || mgr.StreamingManager == null) return false;
-
-            var rawBytes = mgr.StreamingManager.LoadMeshData(mesh);
-            var rawIndices = mgr.StreamingManager.LoadIndicesData(mesh);
-            if (!rawBytes.IsValid || !rawIndices.IsValid) return false;
 
             var data = KandraMeshBlob.Load(mesh, withBlendshapes: true);
             if (data == null) return false;
@@ -620,10 +624,6 @@ return Affine.Mul(in a, in b);
 
             bestBody.EnsureInitialized();
             var bMesh = bestBody.rendererData.mesh;
-            var rawBytes = mgr.StreamingManager.LoadMeshData(bMesh);
-            var rawIndices = mgr.StreamingManager.LoadIndicesData(bMesh);
-            if (!rawBytes.IsValid || !rawIndices.IsValid) return;
-
             var data = KandraMeshBlob.Load(bMesh, withBlendshapes: true);
             if (data == null) return;
             int bvc = bMesh.vertexCount;
@@ -2773,8 +2773,68 @@ return Affine.Mul(in a, in b);
             return;
         // Binding Head automatically binds companion Body mesh & restores/clears BOTH Head and Body sculpt deltas!
         var head = ctx.FindHeadRenderer();
-        if (head != null)
-            LoadMeshIntoSculptor(ctx, head);
+        if (head == null || head.rendererData.mesh == null) return;
+
+        // Fast path: if the same head (and companion body) clones are already bound, reload deltas in place without
+        // re-reading .mdkandra / rebuilding topology & spatial chunks on every equip or preview update.
+        bool headSame = _activeRenderer == head && _activeMesh == head.rendererData.mesh && _basePositions != null && _deltas != null;
+        bool bodySame = _bodyRenderer == null
+            ? FindBestCompanionBodyRenderer(ctx, head) == null
+            : (_bodyMesh != null && _bodyRenderer.rendererData.mesh == _bodyMesh && _bodyDeltas != null);
+        if (headSame && bodySame)
+        {
+            Array.Clear(_deltas, 0, _vertexCount);
+            if (state.Sculpts != null && state.Sculpts.TryGetValue(_activeMeshName, out var hSaved) &&
+                hSaved?.VertexDeltas != null && hSaved.VertexCount == _vertexCount)
+            {
+                foreach (var kv in hSaved.VertexDeltas)
+                    if (kv.Key >= 0 && kv.Key < _vertexCount) _deltas[kv.Key] = kv.Value;
+            }
+            if (_bodyDeltas != null && _bodyVertCount > 0 && !string.IsNullOrEmpty(_bodyMeshName))
+            {
+                Array.Clear(_bodyDeltas, 0, _bodyVertCount);
+                if (state.Sculpts != null && state.Sculpts.TryGetValue(_bodyMeshName, out var bSaved) &&
+                    bSaved?.VertexDeltas != null && bSaved.VertexCount == _bodyVertCount)
+                {
+                    foreach (var kv in bSaved.VertexDeltas)
+                        if (kv.Key >= 0 && kv.Key < _bodyVertCount) _bodyDeltas[kv.Key] = kv.Value;
+                }
+                _bodyDirty = true;
+            }
+            RebuildPositionsNormalsAndUpload();
+            UpdateSkinnedWorldMesh();
+            return;
+        }
+
+        LoadMeshIntoSculptor(ctx, head);
+    }
+
+    private KandraRenderer FindBestCompanionBodyRenderer(TargetContext ctx, KandraRenderer headRenderer)
+    {
+        if (ctx == null || headRenderer == null) return null;
+        var headMesh = headRenderer.rendererData.mesh;
+        KandraRenderer bestBody = null;
+        int bestVerts = 0;
+
+        void Consider(KandraRenderer r)
+        {
+            if (r == null || r == headRenderer || r.rendererData.mesh == null) return;
+            if (r.rendererData.mesh == headMesh) return;
+            string ml = (r.rendererData.mesh.Name ?? "").ToLowerInvariant();
+            if (ml.Contains("hair") || ml.Contains("beard") || ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth"))
+                return;
+            int v = r.rendererData.mesh.vertexCount;
+            if (v > bestVerts) { bestVerts = v; bestBody = r; }
+        }
+
+        foreach (var r in ctx.FindRenderersByMarker(RendererMarkerMaterialType.Body | RendererMarkerMaterialType.Skin))
+            Consider(r);
+        if (bestBody == null)
+        {
+            foreach (var r in ctx.Renderers)
+                Consider(r);
+        }
+        return bestBody;
     }
 
     public void SyncDeltasToActiveState()

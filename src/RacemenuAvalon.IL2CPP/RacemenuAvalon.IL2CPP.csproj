@@ -12,8 +12,8 @@
     <AssemblyName>RacemenuAvalon</AssemblyName>
     <RootNamespace>RacemenuAvalon</RootNamespace>
     <Product>Improved Character Creation</Product>
-    <Version>0.8.2</Version>
-    <InformationalVersion>b0.8.2</InformationalVersion>
+    <Version>0.8.3</Version>
+    <InformationalVersion>b0.8.3</InformationalVersion>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>disable</Nullable>

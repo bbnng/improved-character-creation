@@ -137,7 +137,8 @@ public sealed class BoneTransformEngine
     public void RefreshRig(TargetContext ctx, bool force = false)
     {
         if (ctx == null || !ctx.IsValid) return;
-        if (!force && _cachedRig == ctx.Rig && _cachedRoot == ctx.RootObject.transform && _boneMeta.Length > 0)
+        if (!force && _cachedRig == ctx.Rig && _cachedRoot == ctx.RootObject.transform &&
+            _boneMeta.Length > 0 && ctx.Rig != null && ctx.Rig.bones != null && _boneMeta.Length == ctx.Rig.bones.Length)
             return;
 
         _cachedRig = ctx.Rig;
@@ -1236,6 +1237,13 @@ public sealed class BoneTransformEngine
 
         if (hasPreview && _previewRig.bones != null)
         {
+            if (_previewBoneMeta.Length != _previewRig.bones.Length)
+            {
+                BuildRigMeta(_previewRig, out _previewBoneMeta, out _previewForwardSign, out _, null, null);
+                int pvCount = _previewBoneMeta.Length;
+                _previewWorldPos = new Vector3[pvCount];
+                _previewMatrices = new float3x4[pvCount];
+            }
             ComputeRigMatrices(_previewRig, _previewBoneMeta, _previewForwardSign, ref _previewWorldPos, ref _previewMatrices);
             WriteRigMatrices(arr, limit, _previewRig.bones, _previewMatrices, previewStart, previewLen);
         }

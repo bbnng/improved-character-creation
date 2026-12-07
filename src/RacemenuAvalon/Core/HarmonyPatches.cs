@@ -26,14 +26,15 @@ internal static class HarmonyPatches
 {
     public static void Install(Harmony harmony)
     {
-        // 1. Co-save on game Save (Postfix so saveSlot.ID & HeroId are finalized and postponed saves are skipped)
+        // 1. Co-save on real game Save (CaptureSlotInfo runs ONLY after SavePostpone + TrySerialize + BeginSaving succeed)
         TryPatch(harmony,
-            AccessTools.Method(typeof(LoadSave), nameof(LoadSave.Save), new[] { typeof(SaveSlot), typeof(bool) }),
-            postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(LoadSave_Save_Postfix)));
+            AccessTools.Method(typeof(SaveSlot), nameof(SaveSlot.CaptureSlotInfo)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(SaveSlot_CaptureSlotInfo_Prefix)));
 
-        // 2. Co-save restore on game Load
+        // 2. Co-save restore on game Load (Prefix captures CanLoad so refused loads never wipe ActiveState)
         TryPatch(harmony,
             AccessTools.Method(typeof(LoadSave), nameof(LoadSave.Load), new[] { typeof(SaveSlot), typeof(string) }),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(LoadSave_Load_Prefix)),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(LoadSave_Load_Postfix)));
 
         // 3. Re-apply RaceMenu customizations whenever Hero's BodyFeatures shows
@@ -233,13 +234,16 @@ internal static class HarmonyPatches
         }
     }
 
-    private static void LoadSave_Save_Postfix(SaveSlot saveSlot)
+    private static void SaveSlot_CaptureSlotInfo_Prefix(SaveSlot __instance)
     {
         try
         {
-            if (saveSlot == null) return;
+            if (__instance == null) return;
             Plugin.Sculpt?.SyncDeltasToActiveState();
-            Plugin.CoSave.SaveForSlot(saveSlot.ID, saveSlot.HeroId.ToString(), Plugin.ActiveState);
+            string heroId = __instance.HeroId.ToString();
+            if (!Persistence.CoSaveManager.IsValidHeroKey(heroId) && Hero.Current != null)
+                heroId = Hero.Current.HeroID.ToString();
+            Plugin.CoSave.SaveForSlot(__instance.SaveFileName, __instance.ID, heroId, Plugin.ActiveState);
         }
         catch (Exception ex)
         {
@@ -247,16 +251,26 @@ internal static class HarmonyPatches
         }
     }
 
-    private static void LoadSave_Load_Postfix(SaveSlot saveSlot)
+    private static void LoadSave_Load_Prefix(SaveSlot saveSlot, out bool __state)
     {
+        __state = false;
         try
         {
-            if (saveSlot == null) return;
-            var loaded = Plugin.CoSave.LoadForSlot(saveSlot.ID, saveSlot.HeroId.ToString());
+            __state = saveSlot != null && saveSlot.CanLoad();
+        }
+        catch { }
+    }
+
+    private static void LoadSave_Load_Postfix(SaveSlot saveSlot, bool __state)
+    {
+        if (!__state || saveSlot == null) return;
+        try
+        {
+            var loaded = Plugin.CoSave.LoadForSlot(saveSlot.SaveFileName, saveSlot.ID, saveSlot.HeroId.ToString());
             if (loaded != null)
             {
                 Plugin.ActiveState = loaded;
-                Plugin.Log.LogInfo($"[CoSave] Restored RaceMenu profile for slot '{saveSlot.ID}'.");
+                Plugin.Log.LogInfo($"[CoSave] Restored RaceMenu profile for slot '{saveSlot.SaveFileName ?? saveSlot.ID}'.");
             }
             else
             {
@@ -420,8 +434,8 @@ internal static class HarmonyPatches
             }
 
             // Inventory / character-sheet preview (HeroRenderer copies the hero's BodyFeatures onto its own renderers):
-            // mirror the hero's RaceMenu face/body morphs onto the preview instantly. Sculpts & body morphs are shared
-            // through the Kandra mesh itself (see KandraGpu).
+            // mirror the hero's RaceMenu face/body morphs onto the preview instantly. Sculpts & vertex morphs are applied
+            // to the preview's own private mesh copies by HeroApplier.ApplyToPreviewAsync (see MeshIsolation).
             if (hero != null && RuntimeCompat.Is<HeroRendererBase>(__instance.Features.ParentModel))
                 Plugin.Morphs.ApplyAllToRoot(__instance.Features.SafeGameObject, st);
         }
@@ -555,7 +569,7 @@ internal static class HarmonyPatches
             _preserveBodyStateUntil = Time.unscaledTime + 6f;
             Plugin.Sculpt.SyncDeltasToActiveState();
             Plugin.Applier.CaptureVanillaSelections(Plugin.Target, Plugin.ActiveState);
-            Plugin.Applier.SaveCurrentToCoSave();
+            Plugin.Applier.SaveLatestToCoSave();
             Plugin.Applier.RequestApplyWhenReady(1.25f); // wait out the creator's ToBlack(1f) + TryReloadBodyWithEquips, then apply
             Plugin.NativeUI.Detach(suppressCurrent: true); // prevent re-attach during ToBlack/reload window
         }
@@ -865,7 +879,7 @@ internal static class HarmonyPatches
         try
         {
             // Menu middle-mouse autoscroll owns the pointer (up/down arrow cursor) until the button is released
-            if (UI.Native.MiddleMouseAutoScroll.IsScrolling) return false;
+            if (Plugin.NativeUI != null && Plugin.NativeUI.IsAttached && UI.Native.MiddleMouseAutoScroll.IsScrolling) return false;
             if (Plugin.NativeUI != null && Plugin.NativeUI.ShouldHideGameCursor)
             {
                 UnityEngine.Cursor.lockState = CursorLockMode.None;

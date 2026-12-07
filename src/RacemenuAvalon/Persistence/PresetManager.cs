@@ -32,6 +32,9 @@ public sealed class PresetManager
         NullValueHandling = NullValueHandling.Ignore
     };
 
+    private readonly Dictionary<string, (DateTime mtimeUtc, long len, PresetSummary summary)> _summaryCache =
+        new Dictionary<string, (DateTime, long, PresetSummary)>(StringComparer.OrdinalIgnoreCase);
+
     public PresetManager(string presetsDir, string sculptsDir)
     {
         PresetsDir = presetsDir;
@@ -45,11 +48,21 @@ public sealed class PresetManager
         var list = new List<PresetSummary>();
         if (!Directory.Exists(PresetsDir)) return list;
 
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string file in Directory.GetFiles(PresetsDir, "*.json"))
         {
+            seen.Add(file);
             try
             {
                 var info = new FileInfo(file);
+                DateTime mtimeUtc = info.LastWriteTimeUtc;
+                long len = info.Length;
+                if (_summaryCache.TryGetValue(file, out var cached) && cached.mtimeUtc == mtimeUtc && cached.len == len)
+                {
+                    list.Add(cached.summary);
+                    continue;
+                }
+
                 string name = Path.GetFileNameWithoutExtension(file);
                 if (name.EndsWith(".rmpreset", StringComparison.OrdinalIgnoreCase))
                     name = name.Substring(0, name.Length - ".rmpreset".Length);
@@ -69,15 +82,22 @@ public sealed class PresetManager
                     if (data.Sculpts != null)
                     {
                         foreach (var s in data.Sculpts.Values)
-                            summary.SculptVertCount += s.VertexDeltas?.Count ?? 0;
+                            if (s != null) summary.SculptVertCount += s.VertexDeltas?.Count ?? 0;
                     }
                 }
+                _summaryCache[file] = (mtimeUtc, len, summary);
                 list.Add(summary);
             }
             catch (Exception ex)
             {
                 Plugin.Log.LogWarning($"[Presets] Skipped unreadable preset {file}: {ex.Message}");
             }
+        }
+
+        if (_summaryCache.Count > seen.Count)
+        {
+            var stale = _summaryCache.Keys.Where(k => !seen.Contains(k)).ToList();
+            foreach (var k in stale) _summaryCache.Remove(k);
         }
 
         return list.OrderByDescending(p => p.LastModified).ToList();
@@ -104,7 +124,18 @@ public sealed class PresetManager
         try
         {
             string json = JsonConvert.SerializeObject(state, JsonSettings);
-            File.WriteAllText(savedPath, json);
+            string tmp = savedPath + ".tmp";
+            File.WriteAllText(tmp, json);
+            if (File.Exists(savedPath))
+            {
+                try { File.Replace(tmp, savedPath, null); }
+                catch { File.Delete(savedPath); File.Move(tmp, savedPath); }
+            }
+            else
+            {
+                File.Move(tmp, savedPath);
+            }
+            _summaryCache.Remove(savedPath);
             Plugin.Log.LogInfo($"[Presets] Saved preset '{safe}' to {savedPath}");
             return true;
         }
@@ -123,7 +154,10 @@ public sealed class PresetManager
             string json = File.ReadAllText(filePath);
             var state = JsonConvert.DeserializeObject<RaceMenuState>(json, JsonSettings);
             if (state != null)
+            {
+                state.Sanitize();
                 Plugin.Log.LogInfo($"[Presets] Loaded preset '{state.PresetName}' from {filePath}");
+            }
             return state;
         }
         catch (Exception ex)
@@ -139,6 +173,7 @@ public sealed class PresetManager
         try
         {
             File.Delete(filePath);
+            _summaryCache.Remove(filePath);
             return true;
         }
         catch (Exception ex)

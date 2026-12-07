@@ -28,19 +28,34 @@ public sealed class HeroApplier
     private bool _applying;
     public bool IsApplying => _applying;
 
+    private struct QueuedApply
+    {
+        public bool HasValue;
+        public TargetContext Ctx;
+        public RaceMenuState State;
+        public bool IncludeAssets;
+        public bool IsPresetLoad;
+    }
+    private QueuedApply _queuedApply;
+
     // v1.16.0: readiness-driven (not timer-driven) re-application + continuous in-world/preview watcher
     private bool _pending;
     private float _pendingNotBefore;
     private float _pendingDeadline;
     private float _partialReadySince = -1f;
     private int _lastAppliedSignature;
+    private int _lastAppliedGpuStateSig;
     private float _nextWatchAt;
     private const float WatchIntervalSeconds = 0.25f;
 
     // Preview (Inventory / Character Sheet / Transmog / PhotoMode) watcher state
     private int _lastPreviewId;
     private int _lastPreviewSig;
+    private int _lastPreviewGpuStateSig;
     private bool _previewApplying;
+
+    // MeshIsolation finished a deferred swap on the current target: re-run the GPU vertex engines once
+    private bool _gpuReapplyRequested;
 
     private static FieldInfo _fPresetData;
     private static FieldInfo _fPresetIndex;
@@ -51,8 +66,10 @@ public sealed class HeroApplier
     public void ResetWatchers()
     {
         _lastAppliedSignature = 0;
+        _lastAppliedGpuStateSig = 0;
         _lastPreviewId = 0;
         _lastPreviewSig = 0;
+        _lastPreviewGpuStateSig = 0;
         _partialReadySince = -1f;
     }
 
@@ -81,11 +98,13 @@ public sealed class HeroApplier
     public void UpdateDeferredReapply()
     {
         float now = Time.unscaledTime;
+        UpdateGpuReapply();
 
         if (_pending)
         {
             if (now < _pendingNotBefore) return;
             if (_applying) return;
+            if (Plugin.NativeUI != null && Plugin.NativeUI.IsAttached) return; // creator owns its preview while open
 
             var ctx = Plugin.Target;
             if (!ctx.Refresh())
@@ -102,6 +121,11 @@ public sealed class HeroApplier
                     return;
             }
 
+            // Private mesh copies BEFORE the engines bind (and before readiness: renderers still queued in Kandra switch
+            // instantly, registered ones are hidden for a frame while Kandra releases them, then become ready again).
+            if (NeedsPrivateMeshes(ctx, Plugin.ActiveState) && !Engines.MeshIsolation.EnsureIsolated(ctx.Renderers) && now <= _pendingDeadline)
+                return;
+
             bool expectHead = ctx.IsCharacterCreator || Hero.TppActive;
             bool ready = IsTargetReady(ctx, out bool coreReady, requireActive: expectHead, requireHead: expectHead);
             if (!ready && now <= _pendingDeadline)
@@ -116,6 +140,7 @@ public sealed class HeroApplier
             _pending = false;
             _partialReadySince = -1f;
             _lastAppliedSignature = ComputeTargetSignature(ctx);
+            _lastAppliedGpuStateSig = ComputeGpuStateSignature(Plugin.ActiveState);
             _nextWatchAt = now + WatchIntervalSeconds;
             // Custom assets are re-applied too (idempotent): hairs / beards / eyes / brows / skins / tattoos persist
             // across load, respawn, TPP/FPP switches and body reloads.
@@ -139,19 +164,8 @@ public sealed class HeroApplier
             if (vhc == null || !vhc.InBodyLoading)
             {
                 int sig = ComputeTargetSignature(curCtx);
-                bool sigChanged = sig != _lastAppliedSignature;
-                bool headNeedsGpu = false;
-                bool bodyNeedsGpu = false;
-                if (!sigChanged)
-                {
-                    var head = curCtx.FindHeadRenderer();
-                    if (NeedsHeadGpu(state) && head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh))
-                        headNeedsGpu = true;
-                    if (HasActiveBodyMorphs(state) && Engines.BodyMorphEngine.IsPrimaryBodyMeshUncached(curCtx, head))
-                        bodyNeedsGpu = true;
-                }
-
-                if (sigChanged || headNeedsGpu || bodyNeedsGpu)
+                int gpuSig = ComputeGpuStateSignature(state);
+                if (sig != _lastAppliedSignature || gpuSig != _lastAppliedGpuStateSig)
                 {
                     RequestApplyWhenReady(0f);
                     return;
@@ -174,6 +188,7 @@ public sealed class HeroApplier
             {
                 _lastPreviewId = 0;
                 _lastPreviewSig = 0;
+                _lastPreviewGpuStateSig = 0;
                 Plugin.Bones?.ClearPreviewRig();
                 return;
             }
@@ -191,14 +206,13 @@ public sealed class HeroApplier
 
             int pid = pCtx.RootObject.GetInstanceID();
             int psig = ComputeTargetSignature(pCtx);
-            var head = pCtx.FindHeadRenderer();
-            bool headNeedsGpu = NeedsHeadGpu(state) && head != null && head.rendererData.mesh != null && !Engines.KandraGpu.IsCached(head.rendererData.mesh);
-            bool bodyNeedsGpu = HasActiveBodyMorphs(state) && Engines.BodyMorphEngine.IsPrimaryBodyMeshUncached(pCtx, head);
+            int pGpuSig = ComputeGpuStateSignature(state);
 
-            if (pid != _lastPreviewId || psig != _lastPreviewSig || headNeedsGpu || bodyNeedsGpu)
+            if (pid != _lastPreviewId || psig != _lastPreviewSig || pGpuSig != _lastPreviewGpuStateSig)
             {
                 _lastPreviewId = pid;
                 _lastPreviewSig = psig;
+                _lastPreviewGpuStateSig = pGpuSig;
                 ApplyToPreviewAsync(bf, state).Forget();
             }
         }
@@ -207,6 +221,140 @@ public sealed class HeroApplier
 
     private static bool NeedsHeadGpu(RaceMenuState state) =>
         Engines.SculptEngine.HasAnySculptDeltas(state) || HasActiveFaceMorphs(state);
+
+    private static int ComputeGpuStateSignature(RaceMenuState state)
+    {
+        if (state == null) return 0;
+        unchecked
+        {
+            int h = 17;
+            h = h * 31 + Mathf.RoundToInt(state.DeltoidSize * 1000f);
+            h = h * 31 + Mathf.RoundToInt(state.UpperTorsoSize * 1000f);
+            h = h * 31 + Mathf.RoundToInt(state.ChestBustSize * 1000f);
+            h = h * 31 + Mathf.RoundToInt(state.GlutesSize * 1000f);
+
+            if (state.FaceMorphs != null)
+            {
+                int fmXor = 0;
+                foreach (var kv in state.FaceMorphs)
+                {
+                    if (string.Equals(kv.Key, Engines.FaceMorphEngine.BrowSkinFollowId, StringComparison.Ordinal)) continue;
+                    int q = Mathf.RoundToInt(kv.Value * 1000f);
+                    if (q != 0) fmXor ^= (kv.Key?.GetHashCode() ?? 0) * 397 ^ q;
+                }
+                h = h * 31 + fmXor;
+            }
+
+            if (state.MuscleMorphs != null)
+            {
+                int mmXor = 0;
+                foreach (var kv in state.MuscleMorphs)
+                {
+                    var m = kv.Value;
+                    if (m == null || m.IsIdentity) continue;
+                    int mh = (kv.Key?.GetHashCode() ?? 0) * 397
+                             ^ Mathf.RoundToInt(m.Size * 1000f)
+                             ^ (Mathf.RoundToInt(m.Width * 1000f) * 13)
+                             ^ (Mathf.RoundToInt(m.Depth * 1000f) * 29)
+                             ^ (Mathf.RoundToInt(m.Lift * 1000f) * 53);
+                    mmXor ^= mh;
+                }
+                h = h * 31 + mmXor;
+            }
+
+            if (state.Sculpts != null)
+            {
+                int scXor = 0;
+                foreach (var kv in state.Sculpts)
+                {
+                    var s = kv.Value;
+                    if (s?.VertexDeltas == null || s.VertexDeltas.Count == 0) continue;
+                    scXor ^= (kv.Key?.GetHashCode() ?? 0) * 397 ^ s.VertexCount ^ (s.VertexDeltas.Count * 17);
+                }
+                h = h * 31 + scXor;
+            }
+
+            return h == 0 ? 1 : h;
+        }
+    }
+
+    /// <summary>
+    /// The character will get GPU vertex edits (sculpts, face / body sliders), or is open in the Character Creator where
+    /// the player can start them at any moment: give its renderers private mesh copies up front (see MeshIsolation).
+    /// The engines also isolate on their own when they bind, so this only avoids a late extra re-apply.
+    /// </summary>
+    private static bool NeedsPrivateMeshes(TargetContext ctx, RaceMenuState state) =>
+        ctx != null && (ctx.IsCharacterCreator || (state != null && (NeedsHeadGpu(state) || HasActiveBodyMorphs(state))));
+
+    /// <summary>
+    /// MeshIsolation finished a DEFERRED swap (Kandra had to release a registered renderer first). Any engine that tried
+    /// to bind meanwhile backed off, so re-apply the profile onto the character that owns the renderer.
+    /// </summary>
+    public void OnRendererIsolated(KandraRenderer renderer)
+    {
+        if (renderer == null) return;
+        try
+        {
+            var root = Plugin.Target?.RootObject;
+            if (root != null && renderer.transform.IsChildOf(root.transform))
+            {
+                _gpuReapplyRequested = true; // in-world hero or Character Creator preview (see UpdateGpuReapply)
+                return;
+            }
+            // Inventory / Character Sheet preview: the watcher re-applies once the signature (mesh ids) is re-checked
+            _lastPreviewSig = 0;
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Re-runs only the GPU vertex engines on the current target after a deferred isolation. Blend-shape weights,
+    /// materials and bones are untouched by a mesh swap, so a full ApplyAllAsync (custom assets etc.) is not needed.
+    /// </summary>
+    private void UpdateGpuReapply()
+    {
+        if (!_gpuReapplyRequested || _applying) return;
+        if (_pending)
+        {
+            _gpuReapplyRequested = false; // the pending full apply binds the engines anyway
+            return;
+        }
+        // Character Creator still waiting for its preview body: its own ready step (which waits for isolation) applies everything
+        if (Plugin.NativeUI != null && Plugin.NativeUI.IsAttached && Plugin.NativeUI.IsWaitingForPreviewBody)
+        {
+            _gpuReapplyRequested = false;
+            return;
+        }
+
+        var state = Plugin.ActiveState;
+        var ctx = Plugin.Target;
+        if (state == null || !ctx.Refresh())
+        {
+            _gpuReapplyRequested = false;
+            return;
+        }
+        if (!Engines.MeshIsolation.EnsureIsolated(ctx.Renderers)) return; // another renderer still in flight
+
+        _gpuReapplyRequested = false;
+        try
+        {
+            if (Engines.SculptEngine.HasAnySculptDeltas(state))
+                Plugin.Sculpt.ApplyStateToTarget(ctx, state);
+            Plugin.BodyMorphs.ApplyAll(ctx, state);
+            Plugin.FaceMorphs.ApplyAll(ctx, state);
+            Plugin.Assets.NotifyHeadShapeChanged(ctx);
+            if (!ctx.IsCharacterCreator)
+            {
+                _lastAppliedSignature = ComputeTargetSignature(ctx); // the watcher must not re-apply the same meshes again
+                _lastAppliedGpuStateSig = ComputeGpuStateSignature(state);
+            }
+            Plugin.Log.LogInfo($"[HeroApplier] Re-applied GPU customizations onto private mesh copies (creator={ctx.IsCharacterCreator}, gpuCached={Engines.KandraGpu.CachedMeshCount}).");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[HeroApplier] GPU re-apply after isolation failed: {ex.Message}");
+        }
+    }
 
     private static int ComputeTargetSignature(TargetContext ctx)
     {
@@ -284,7 +432,20 @@ public sealed class HeroApplier
 
     public async UniTask ApplyAllAsync(TargetContext ctx, RaceMenuState state, bool includeAssets = true, bool isPresetLoad = false)
     {
-        if (_applying || ctx == null || !ctx.IsValid || state == null) return;
+        if (ctx == null || !ctx.IsValid || state == null) return;
+        if (_applying)
+        {
+            // Never silently drop a preset load or undo/redo that arrives while an earlier apply is still running.
+            _queuedApply = new QueuedApply
+            {
+                HasValue = true,
+                Ctx = ctx,
+                State = state,
+                IncludeAssets = _queuedApply.HasValue ? (_queuedApply.IncludeAssets || includeAssets) : includeAssets,
+                IsPresetLoad = _queuedApply.HasValue ? (_queuedApply.IsPresetLoad || isPresetLoad) : isPresetLoad
+            };
+            return;
+        }
         _applying = true;
         try
         {
@@ -336,6 +497,12 @@ public sealed class HeroApplier
         finally
         {
             _applying = false;
+            if (_queuedApply.HasValue)
+            {
+                var next = _queuedApply;
+                _queuedApply = default;
+                ApplyAllAsync(next.Ctx, next.State, next.IncludeAssets, next.IsPresetLoad).Forget();
+            }
         }
     }
 
@@ -356,6 +523,11 @@ public sealed class HeroApplier
             float waitStart = Time.unscaledTime;
             while (IsCreatorBusy(cc) && Time.unscaledTime - waitStart < 3f)
                 await UniTask.Yield();
+            if (IsCreatorBusy(cc))
+            {
+                Plugin.Log.LogWarning("[HeroApplier] Skipped vanilla preset refresh because CharacterCreator stayed busy for 3s.");
+                return;
+            }
 
             int genderIdx = Mathf.Clamp(v.Gender >= 0 ? v.Gender : cc.GetGenderIndex(), 0, 1);
             Gender g = CharacterCreatorTemplate.GenderOfIndex(genderIdx);
@@ -436,14 +608,19 @@ public sealed class HeroApplier
         {
             // Wait until the preview body and its head renderer are spawned and registered in Kandra BEFORE
             // checking what needs GPU upload (previously checked head on frame 0 and exited early if null!).
+            // The preview shares its body / gear / head KandraMesh assets with NPCs: give it private copies first.
             TargetContext ctx = null;
             float deadline = Time.unscaledTime + 3.0f;
             while (Time.unscaledTime < deadline)
             {
                 if (previewFeatures.HasBeenDiscarded) return;
                 ctx = TargetContext.FromBodyFeatures(previewFeatures);
-                if (ctx != null && ctx.IsValid && IsTargetReady(ctx, out _, requireActive: true, requireHead: true))
-                    break;
+                if (ctx != null && ctx.IsValid)
+                {
+                    bool isolated = !NeedsPrivateMeshes(ctx, state) || Engines.MeshIsolation.EnsureIsolated(ctx.Renderers);
+                    if (isolated && IsTargetReady(ctx, out _, requireActive: true, requireHead: true))
+                        break;
+                }
                 await UniTask.Yield();
             }
 
@@ -478,6 +655,7 @@ public sealed class HeroApplier
 
             _lastPreviewId = ctx.RootObject.GetInstanceID();
             _lastPreviewSig = ComputeTargetSignature(ctx);
+            _lastPreviewGpuStateSig = ComputeGpuStateSignature(state);
             Plugin.Log.LogInfo($"[HeroApplier] Applied profile to Preview (renderers={ctx.Renderers.Length}, head='{(headMesh != null ? headMesh.Name : "none")}', sculpt={needSculpt}, face={needFace}, body={needBody}, gpuCached={Engines.KandraGpu.CachedMeshCount}).");
         }
         catch (Exception ex)
@@ -494,7 +672,10 @@ public sealed class HeroApplier
     {
         if (state?.FaceMorphs == null || state.FaceMorphs.Count == 0) return false;
         foreach (var kv in state.FaceMorphs)
+        {
+            if (string.Equals(kv.Key, Engines.FaceMorphEngine.BrowSkinFollowId, StringComparison.Ordinal)) continue;
             if (Mathf.Abs(kv.Value) > 0.002f) return true;
+        }
         return false;
     }
 
@@ -514,11 +695,9 @@ public sealed class HeroApplier
         return false;
     }
 
-    public void SaveCurrentToCoSave()
+    /// <summary>Writes only latest.json (never overwrites any save slot's co-save before the player actually saves).</summary>
+    public void SaveLatestToCoSave()
     {
-        string heroId = Plugin.CoSave.CurrentHeroKey;
-        if (string.IsNullOrEmpty(heroId))
-            heroId = Hero.Current?.ID ?? "default";
-        Plugin.CoSave.SaveForSlot(Plugin.CoSave.CurrentSlotKey, heroId, Plugin.ActiveState);
+        Plugin.CoSave.SaveLatestOnly(Plugin.ActiveState);
     }
 }

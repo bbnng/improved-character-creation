@@ -71,6 +71,8 @@ public static class ObjMeshIO
         File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
     }
 
+    private static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+
     public static Vector3[] ReadObjPositions(string path)
     {
         var verts = new List<Vector3>(4096);
@@ -84,6 +86,8 @@ public static class ObjMeshIO
                 float.TryParse(parts[2], NumberStyles.Float, inv, out float y) &&
                 float.TryParse(parts[3], NumberStyles.Float, inv, out float z))
             {
+                if (!IsFinite(x) || !IsFinite(y) || !IsFinite(z))
+                    throw new InvalidDataException("OBJ contains NaN or Infinity vertex coordinates.");
                 verts.Add(new Vector3(x, y, z));
             }
         }
@@ -124,20 +128,23 @@ public static class ObjMeshIO
             {
                 string[] p = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 if (p.Length >= 4 && float.TryParse(p[1], NumberStyles.Float, inv, out float x) &&
-                    float.TryParse(p[2], NumberStyles.Float, inv, out float y) && float.TryParse(p[3], NumberStyles.Float, inv, out float z))
+                    float.TryParse(p[2], NumberStyles.Float, inv, out float y) && float.TryParse(p[3], NumberStyles.Float, inv, out float z) &&
+                    IsFinite(x) && IsFinite(y) && IsFinite(z))
                     rawPos.Add(new Vector3(x, y, z));
             }
             else if (line.StartsWith("vt", StringComparison.Ordinal) && line.Length > 2 && char.IsWhiteSpace(line[2]))
             {
                 string[] p = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
-                if (p.Length >= 3 && float.TryParse(p[1], NumberStyles.Float, inv, out float u) && float.TryParse(p[2], NumberStyles.Float, inv, out float v))
+                if (p.Length >= 3 && float.TryParse(p[1], NumberStyles.Float, inv, out float u) && float.TryParse(p[2], NumberStyles.Float, inv, out float v) &&
+                    IsFinite(u) && IsFinite(v))
                     rawUv.Add(new Vector2(u, v));
             }
             else if (line.StartsWith("vn", StringComparison.Ordinal) && line.Length > 2 && char.IsWhiteSpace(line[2]))
             {
                 string[] p = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 if (p.Length >= 4 && float.TryParse(p[1], NumberStyles.Float, inv, out float x) &&
-                    float.TryParse(p[2], NumberStyles.Float, inv, out float y) && float.TryParse(p[3], NumberStyles.Float, inv, out float z))
+                    float.TryParse(p[2], NumberStyles.Float, inv, out float y) && float.TryParse(p[3], NumberStyles.Float, inv, out float z) &&
+                    IsFinite(x) && IsFinite(y) && IsFinite(z))
                     rawNorm.Add(new Vector3(x, y, z));
             }
             else if (line[0] == 'f' && char.IsWhiteSpace(line[1]))
@@ -225,7 +232,8 @@ public static class ObjMeshIO
                 if (p.Length >= 4 &&
                     float.TryParse(p[1], NumberStyles.Float, inv, out float x) &&
                     float.TryParse(p[2], NumberStyles.Float, inv, out float y) &&
-                    float.TryParse(p[3], NumberStyles.Float, inv, out float z))
+                    float.TryParse(p[3], NumberStyles.Float, inv, out float z) &&
+                    IsFinite(x) && IsFinite(y) && IsFinite(z))
                 {
                     rawPos.Add(new Vector3(x, y, z));
                 }
@@ -235,7 +243,8 @@ public static class ObjMeshIO
                 string[] p = line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 if (p.Length >= 3 &&
                     float.TryParse(p[1], NumberStyles.Float, inv, out float u) &&
-                    float.TryParse(p[2], NumberStyles.Float, inv, out float v))
+                    float.TryParse(p[2], NumberStyles.Float, inv, out float v) &&
+                    IsFinite(u) && IsFinite(v))
                 {
                     rawUv.Add(new Vector2(u, v));
                 }
@@ -246,7 +255,8 @@ public static class ObjMeshIO
                 if (p.Length >= 4 &&
                     float.TryParse(p[1], NumberStyles.Float, inv, out float x) &&
                     float.TryParse(p[2], NumberStyles.Float, inv, out float y) &&
-                    float.TryParse(p[3], NumberStyles.Float, inv, out float z))
+                    float.TryParse(p[3], NumberStyles.Float, inv, out float z) &&
+                    IsFinite(x) && IsFinite(y) && IsFinite(z))
                 {
                     rawNorm.Add(new Vector3(x, y, z));
                 }

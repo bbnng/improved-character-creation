@@ -25,6 +25,8 @@ namespace RacemenuAvalon.Engines;
 /// postfix immediately re-uploads our cached vertices in the SAME call, so customizations never pop in late.
 /// The cache is bound to the RaceMenuState instance it was built from and is dropped as soon as the active state
 /// object is replaced (game load / new game), so a stale character can never leak onto another save.
+/// Only private per-renderer copies made by <see cref="MeshIsolation"/> are ever written: a KandraMesh asset is one GPU
+/// vertex region shared by every renderer (NPCs included) that uses it, so writes to shared meshes are dropped.
 /// </summary>
 public static class KandraGpu
 {
@@ -106,6 +108,14 @@ public static class KandraGpu
         if (mesh != null) Cache.Remove(mesh.GetInstanceID());
     }
 
+    /// <summary>Drops the cached vertices of a mesh by instance id (works after the mesh was destroyed).</summary>
+    public static void Forget(int meshInstanceId)
+    {
+        Cache.Remove(meshInstanceId);
+    }
+
+    private static readonly HashSet<int> _sharedWriteWarned = new HashSet<int>();
+
     private static GraphicsBuffer GetBuffer(KandraRendererManager mgr)
     {
 #if IL2CPP
@@ -124,6 +134,13 @@ public static class KandraGpu
     public static void Upload(KandraMesh mesh, Vector3[] positions, Vector3[] normals, Vector3[] tangents, int vertCount, bool pristine, string logTag)
     {
         if (mesh == null || positions == null || normals == null || tangents == null || vertCount <= 0) return;
+        if (!MeshIsolation.IsPrivate(mesh))
+        {
+            // Shared with NPCs (engines only bind isolated renderers, so this is a stale binding): never write it.
+            if (_sharedWriteWarned.Add(mesh.GetInstanceID()))
+                Plugin.Log.LogInfo($"[{logTag}] Skipped GPU write to shared mesh '{mesh.Name}' (not isolated).");
+            return;
+        }
         ValidateOwner();
 
         int id = mesh.GetInstanceID();

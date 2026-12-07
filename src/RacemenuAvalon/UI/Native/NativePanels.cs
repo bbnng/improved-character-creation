@@ -1720,9 +1720,23 @@ public sealed class NativePanels
             string p = objPath;
             NativeUIStyle.CreateButton("Imp_" + Path.GetFileName(p), objBody, "Import: " + Path.GetFileName(p), () =>
             {
-                sc.ImportHeadObj(p, out string msg);
-                owner.ShowToast(msg);
-                owner.RebuildCustomTabContent();
+                try
+                {
+                    if (!File.Exists(p))
+                    {
+                        owner.ShowToast("OBJ file no longer exists on disk");
+                        owner.RebuildCustomTabContent();
+                        return;
+                    }
+                    sc.ImportHeadObj(p, out string msg);
+                    owner.ShowToast(msg);
+                    owner.RebuildCustomTabContent();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"[Sculpt] OBJ import failed ({p}): {ex.Message}");
+                    owner.ShowToast("OBJ import failed: " + ex.Message);
+                }
             }, 26f, 13f);
         }
     }
@@ -1762,17 +1776,7 @@ public sealed class NativePanels
         var presets = Plugin.Presets.ListPresets();
         NativeUIStyle.CreateSectionHeader(host, $"Saved Presets ({presets.Count})", "Reset All", () =>
         {
-            var cur = Plugin.ActiveState;
-            cur.ResetToDefaults();
-            Plugin.Bones.ResetAll(cur);
-            Plugin.Sculpt.ResetSculpt();
-            Plugin.Morphs.ResetCategory(ctx, cur, MorphCategory.All);
-            // ResetToDefaults only cleared the data: push the neutral face sliders + iris/pupil/limbal values to the GPU too
-            Plugin.FaceMorphs.ResetAll(ctx, cur);
-            Plugin.Colors.RevertEyeColor(ctx);
-            Plugin.Colors.ApplyEyeShaderParams(ctx, cur.Colors, forceApply: true);
-            owner.RebuildCustomTabContent();
-            owner.ShowToast("Reset all RaceMenu customizations");
+            ResetAllCustomizationsAsync(ctx, owner).Forget();
         });
 
         if (presets.Count == 0)
@@ -1796,7 +1800,7 @@ public sealed class NativePanels
                     {
                         Plugin.ActiveState = loaded;
                         Plugin.Applier.ApplyAllAsync(ctx, Plugin.ActiveState, includeAssets: true, isPresetLoad: true).Forget();
-                        Plugin.Applier.SaveCurrentToCoSave();
+                        Plugin.Applier.SaveLatestToCoSave();
                         owner.ShowToast($"Loaded '{preset.Name}'");
                         owner.RebuildCustomTabContent(); // rebuild immediately so Save/UI reflect loaded state
                     }
@@ -1942,5 +1946,50 @@ public sealed class NativePanels
             owner.ShowToast($"Applied {entry.DisplayName}");
             ApplyAsync(entry).Forget();
         }, onVanilla: customActive ? () => RemoveAsync().Forget() : (Action)null);
+    }
+
+    private static async UniTaskVoid ResetAllCustomizationsAsync(TargetContext ctx, NativeRaceMenuHost owner)
+    {
+        try
+        {
+            var cur = Plugin.ActiveState;
+            var prevColors = cur.Colors?.Clone();
+            var prevAssets = cur.Assets?.Clone();
+
+            cur.ResetToDefaults();
+
+            // Remove any equipped custom assets so vanilla hair/beard/eyes/skin/tattoos return immediately
+            if (prevAssets != null && ctx != null && ctx.IsValid)
+            {
+                if (!string.IsNullOrEmpty(prevAssets.HairAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.Hair);
+                if (!string.IsNullOrEmpty(prevAssets.BeardAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.Beard);
+                if (!string.IsNullOrEmpty(prevAssets.EyeTextureId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.Eyes);
+                if (!string.IsNullOrEmpty(prevAssets.EyebrowAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.Eyebrows);
+                if (!string.IsNullOrEmpty(prevAssets.FaceSkinAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.FaceSkin);
+                if (!string.IsNullOrEmpty(prevAssets.BodySkinAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.BodySkin);
+                if (!string.IsNullOrEmpty(prevAssets.FaceTattooAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.FaceTattoo);
+                if (!string.IsNullOrEmpty(prevAssets.BodyTattooAssetId)) await Plugin.Assets.RemoveCustomAsync(ctx, cur, CustomAssetCategory.BodyTattoo);
+                ctx.Refresh();
+            }
+
+            Plugin.Bones.ResetAll(cur);
+            // Clear BOTH head and body sculpt deltas unconditionally regardless of active Sculpt TargetMode
+            Plugin.Sculpt.ClearAllSculptsForVanillaReset();
+            Plugin.Morphs.ResetCategory(ctx, cur, MorphCategory.All);
+            Plugin.BodyMorphs.ForceRestoreBase(ctx);
+            Plugin.FaceMorphs.ResetAll(ctx, cur);
+            Plugin.Overlays.ApplyAll(ctx, cur);
+            GeneralUndoHistory.RevertDisabledColors(ctx, prevColors, cur.Colors);
+            Plugin.Colors.RevertEyeColor(ctx);
+            Plugin.Colors.ApplyEyeShaderParams(ctx, cur.Colors, forceApply: true);
+
+            owner.RebuildCustomTabContent();
+            owner.ShowToast("Reset all RaceMenu customizations");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[NativePanels] ResetAll failed: {ex.Message}");
+            owner.ShowToast("Reset failed: " + ex.Message);
+        }
     }
 }

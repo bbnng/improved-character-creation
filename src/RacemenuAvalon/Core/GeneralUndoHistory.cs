@@ -229,34 +229,36 @@ public sealed class GeneralUndoHistory
             owner.RefreshActiveVanillaTabIfOpen();
     }
 
+    internal static void RevertDisabledColors(TargetContext ctx, ColorProfile prevColors, ColorProfile curColors)
+    {
+        if (ctx == null || prevColors == null || curColors == null) return;
+        if (prevColors.SkinColorEnabled && !curColors.SkinColorEnabled)
+            ctx.Features?.SkinColor?.Spawn();
+
+        bool prevBrowActive = prevColors.EyebrowColorEnabled || (prevColors.SyncEyebrowToHair && prevColors.HairColor.Enabled);
+        bool curBrowActive = curColors.EyebrowColorEnabled || (curColors.SyncEyebrowToHair && curColors.HairColor.Enabled);
+        if (prevBrowActive && !curBrowActive)
+            ctx.Features?.Eyebrows?.Spawn();
+
+        if (prevColors.HairColor.Enabled && !curColors.HairColor.Enabled)
+            RestoreVanillaHairOrBeard(ctx, isBeard: false);
+
+        bool prevBeardActive = prevColors.BeardColor.Enabled || (prevColors.SyncBeardToHair && prevColors.HairColor.Enabled);
+        bool curBeardActive = curColors.BeardColor.Enabled || (curColors.SyncBeardToHair && curColors.HairColor.Enabled);
+        if (prevBeardActive && !curBeardActive)
+            RestoreVanillaHairOrBeard(ctx, isBeard: true);
+
+        if (prevColors.FaceTattooColor.Enabled && !curColors.FaceTattooColor.Enabled)
+            ctx.Features?.FaceTattoo?.Spawn();
+
+        if (prevColors.BodyTattooColor.Enabled && !curColors.BodyTattooColor.Enabled)
+            ctx.Features?.BodyTattoo?.Spawn();
+    }
+
     private static void ApplyFastNonAssetChanges(TargetContext ctx, ColorProfile prevColors, RaceMenuState state)
     {
         // Revert any color overrides that transitioned from Enabled -> Disabled
-        var curColors = state.Colors;
-        if (prevColors != null && curColors != null)
-        {
-            if (prevColors.SkinColorEnabled && !curColors.SkinColorEnabled)
-                ctx.Features?.SkinColor?.Spawn();
-
-            bool prevBrowActive = prevColors.EyebrowColorEnabled || (prevColors.SyncEyebrowToHair && prevColors.HairColor.Enabled);
-            bool curBrowActive = curColors.EyebrowColorEnabled || (curColors.SyncEyebrowToHair && curColors.HairColor.Enabled);
-            if (prevBrowActive && !curBrowActive)
-                ctx.Features?.Eyebrows?.Spawn();
-
-            if (prevColors.HairColor.Enabled && !curColors.HairColor.Enabled)
-                RestoreVanillaHairOrBeard(ctx, isBeard: false);
-
-            bool prevBeardActive = prevColors.BeardColor.Enabled || (prevColors.SyncBeardToHair && prevColors.HairColor.Enabled);
-            bool curBeardActive = curColors.BeardColor.Enabled || (curColors.SyncBeardToHair && curColors.HairColor.Enabled);
-            if (prevBeardActive && !curBeardActive)
-                RestoreVanillaHairOrBeard(ctx, isBeard: true);
-
-            if (prevColors.FaceTattooColor.Enabled && !curColors.FaceTattooColor.Enabled)
-                ctx.Features?.FaceTattoo?.Spawn();
-
-            if (prevColors.BodyTattooColor.Enabled && !curColors.BodyTattooColor.Enabled)
-                ctx.Features?.BodyTattoo?.Spawn();
-        }
+        RevertDisabledColors(ctx, prevColors, state.Colors);
 
         Plugin.Morphs.ApplyAll(ctx, state, resetUnspecified: true);
         Plugin.Bones.ApplyBodyFatBlendshape(ctx, state.BodyFat);
@@ -306,19 +308,19 @@ public sealed class GeneralUndoHistory
             foreach (var kv in src.Morphs) clone.Morphs[kv.Key] = kv.Value;
 
         if (src.BoneTransforms != null)
-            foreach (var kv in src.BoneTransforms) clone.BoneTransforms[kv.Key] = kv.Value.Clone();
+            foreach (var kv in src.BoneTransforms) if (kv.Value != null) clone.BoneTransforms[kv.Key] = kv.Value.Clone();
 
         if (src.MuscleMorphs != null)
-            foreach (var kv in src.MuscleMorphs) clone.MuscleMorphs[kv.Key] = kv.Value.Clone();
+            foreach (var kv in src.MuscleMorphs) if (kv.Value != null) clone.MuscleMorphs[kv.Key] = kv.Value.Clone();
 
         if (src.FaceMorphs != null)
             foreach (var kv in src.FaceMorphs) clone.FaceMorphs[kv.Key] = kv.Value;
 
         if (src.FaceOverlays != null)
-            foreach (var layer in src.FaceOverlays) clone.FaceOverlays.Add(layer.Clone());
+            foreach (var layer in src.FaceOverlays) if (layer != null) clone.FaceOverlays.Add(layer.Clone());
 
         if (src.BodyOverlays != null)
-            foreach (var layer in src.BodyOverlays) clone.BodyOverlays.Add(layer.Clone());
+            foreach (var layer in src.BodyOverlays) if (layer != null) clone.BodyOverlays.Add(layer.Clone());
 
         // Sculpts intentionally omitted so SculptEngine undo/redo stays completely independent
         return clone;
@@ -595,6 +597,7 @@ public sealed class GeneralUndoHistory
             for (int i = 0; i < layers.Count; i++)
             {
                 var l = layers[i];
+                if (l == null) continue;
                 h = h * 31 + (l.Enabled ? 1 : 0);
                 h = h * 31 + HashStr(l.AssetId);
                 h = h * 31 + HashCol(l.Color);

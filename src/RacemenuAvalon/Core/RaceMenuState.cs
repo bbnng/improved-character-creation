@@ -209,13 +209,13 @@ public class ColorProfile
         EyebrowColorEnabled = EyebrowColorEnabled,
         EyebrowColor = EyebrowColor,
         SyncEyebrowToHair = SyncEyebrowToHair,
-        HairColor = HairColor.Clone(),
+        HairColor = (HairColor ?? new HairColorOverride()).Clone(),
         SyncDyeChannelsToHair = SyncDyeChannelsToHair,
         HairDyeChannelsDirty = HairDyeChannelsDirty,
-        BeardColor = BeardColor.Clone(),
+        BeardColor = (BeardColor ?? new HairColorOverride()).Clone(),
         SyncBeardToHair = SyncBeardToHair,
-        FaceTattooColor = FaceTattooColor.Clone(),
-        BodyTattooColor = BodyTattooColor.Clone()
+        FaceTattooColor = (FaceTattooColor ?? new TattooColorOverride()).Clone(),
+        BodyTattooColor = (BodyTattooColor ?? new TattooColorOverride()).Clone()
     };
 }
 
@@ -251,10 +251,13 @@ public class SculptMeshDelta
         {
             MeshName = MeshName,
             VertexCount = VertexCount,
-            VertexDeltas = new Dictionary<int, SerializableVector3>(VertexDeltas.Count)
+            VertexDeltas = new Dictionary<int, SerializableVector3>(VertexDeltas?.Count ?? 0)
         };
-        foreach (var kv in VertexDeltas)
-            copy.VertexDeltas[kv.Key] = kv.Value;
+        if (VertexDeltas != null)
+        {
+            foreach (var kv in VertexDeltas)
+                copy.VertexDeltas[kv.Key] = kv.Value;
+        }
         return copy;
     }
 }
@@ -294,6 +297,7 @@ public class RaceMenuState
     public string Author = "";
     public string CreatedUtc = "";
     public string CharacterName = "";
+    public string CoSaveHeroId;
 
     public VanillaCreatorSelection Vanilla = new VanillaCreatorSelection();
     public AssetSelections Assets = new AssetSelections();
@@ -324,9 +328,10 @@ public class RaceMenuState
             Author = Author,
             CreatedUtc = CreatedUtc,
             CharacterName = CharacterName,
+            CoSaveHeroId = CoSaveHeroId,
             Vanilla = (Vanilla ?? new VanillaCreatorSelection()).Clone(),
-            Assets = Assets.Clone(),
-            Colors = Colors.Clone(),
+            Assets = (Assets ?? new AssetSelections()).Clone(),
+            Colors = (Colors ?? new ColorProfile()).Clone(),
             OverallHeight = OverallHeight,
             BodyFat = BodyFat,
             GlutesSize = GlutesSize,
@@ -335,14 +340,23 @@ public class RaceMenuState
             ChestBustSize = ChestBustSize
         };
 
-        foreach (var kv in Morphs)
-            clone.Morphs[kv.Key] = kv.Value;
+        if (Morphs != null)
+        {
+            foreach (var kv in Morphs)
+                clone.Morphs[kv.Key] = kv.Value;
+        }
 
-        foreach (var kv in BoneTransforms)
-            clone.BoneTransforms[kv.Key] = kv.Value.Clone();
+        if (BoneTransforms != null)
+        {
+            foreach (var kv in BoneTransforms)
+                if (kv.Value != null) clone.BoneTransforms[kv.Key] = kv.Value.Clone();
+        }
 
-        foreach (var kv in MuscleMorphs)
-            clone.MuscleMorphs[kv.Key] = kv.Value.Clone();
+        if (MuscleMorphs != null)
+        {
+            foreach (var kv in MuscleMorphs)
+                if (kv.Value != null) clone.MuscleMorphs[kv.Key] = kv.Value.Clone();
+        }
 
         if (FaceMorphs != null)
         {
@@ -350,16 +364,129 @@ public class RaceMenuState
                 clone.FaceMorphs[kv.Key] = kv.Value;
         }
 
-        foreach (var layer in FaceOverlays)
-            clone.FaceOverlays.Add(layer.Clone());
+        if (FaceOverlays != null)
+        {
+            foreach (var layer in FaceOverlays)
+                if (layer != null) clone.FaceOverlays.Add(layer.Clone());
+        }
 
-        foreach (var layer in BodyOverlays)
-            clone.BodyOverlays.Add(layer.Clone());
+        if (BodyOverlays != null)
+        {
+            foreach (var layer in BodyOverlays)
+                if (layer != null) clone.BodyOverlays.Add(layer.Clone());
+        }
 
-        foreach (var kv in Sculpts)
-            clone.Sculpts[kv.Key] = kv.Value.Clone();
+        if (Sculpts != null)
+        {
+            foreach (var kv in Sculpts)
+                if (kv.Value != null) clone.Sculpts[kv.Key] = kv.Value.Clone();
+        }
 
         return clone;
+    }
+
+    private static float SafeFloat(float v, float fallback) =>
+        float.IsNaN(v) || float.IsInfinity(v) ? fallback : v;
+
+    private static SerializableVector3 SafeVec(SerializableVector3 v, float fallback) =>
+        new SerializableVector3(SafeFloat(v.x, fallback), SafeFloat(v.y, fallback), SafeFloat(v.z, fallback));
+
+    private static SerializableColor SafeCol(SerializableColor c) =>
+        new SerializableColor(SafeFloat(c.r, 1f), SafeFloat(c.g, 1f), SafeFloat(c.b, 1f), SafeFloat(c.a, 1f));
+
+    /// <summary>Normalizes a freshly deserialized state so null entries or NaN/Inf floats can never crash Update/Undo/GPU.</summary>
+    public void Sanitize()
+    {
+        Vanilla ??= new VanillaCreatorSelection();
+        Assets ??= new AssetSelections();
+        Colors ??= new ColorProfile();
+        Colors.HairColor ??= new HairColorOverride();
+        Colors.BeardColor ??= new HairColorOverride();
+        Colors.FaceTattooColor ??= new TattooColorOverride();
+        Colors.BodyTattooColor ??= new TattooColorOverride();
+        Morphs ??= new Dictionary<string, float>(StringComparer.Ordinal);
+        BoneTransforms ??= new Dictionary<string, BoneTransformEntry>(StringComparer.Ordinal);
+        MuscleMorphs ??= new Dictionary<string, MuscleMorphEntry>(StringComparer.Ordinal);
+        FaceMorphs ??= new Dictionary<string, float>(StringComparer.Ordinal);
+        FaceOverlays ??= new List<OverlayLayer>();
+        BodyOverlays ??= new List<OverlayLayer>();
+        Sculpts ??= new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
+
+        OverallHeight = SafeFloat(OverallHeight, 1.0f);
+        BodyFat = SafeFloat(BodyFat, 0.0f);
+        GlutesSize = SafeFloat(GlutesSize, 1.0f);
+        DeltoidSize = SafeFloat(DeltoidSize, 1.0f);
+        UpperTorsoSize = SafeFloat(UpperTorsoSize, 1.0f);
+        ChestBustSize = SafeFloat(ChestBustSize, 1.0f);
+
+        SanitizeFloatDict(Morphs, 0f);
+        SanitizeFloatDict(FaceMorphs, 0f);
+
+        List<string> dropKeys = null;
+        foreach (var kv in BoneTransforms)
+        {
+            if (kv.Value == null) { (dropKeys ??= new List<string>()).Add(kv.Key); continue; }
+            kv.Value.PositionOffset = SafeVec(kv.Value.PositionOffset, 0f);
+            kv.Value.RotationOffset = SafeVec(kv.Value.RotationOffset, 0f);
+            kv.Value.Scale = SafeVec(kv.Value.Scale, 1f);
+        }
+        if (dropKeys != null) { foreach (var k in dropKeys) BoneTransforms.Remove(k); dropKeys.Clear(); }
+
+        foreach (var kv in MuscleMorphs)
+        {
+            if (kv.Value == null) { (dropKeys ??= new List<string>()).Add(kv.Key); continue; }
+            kv.Value.Size = SafeFloat(kv.Value.Size, 1f);
+            kv.Value.Width = SafeFloat(kv.Value.Width, 1f);
+            kv.Value.Depth = SafeFloat(kv.Value.Depth, 1f);
+            kv.Value.Lift = SafeFloat(kv.Value.Lift, 0f);
+        }
+        if (dropKeys != null) { foreach (var k in dropKeys) MuscleMorphs.Remove(k); dropKeys.Clear(); }
+
+        SanitizeOverlays(FaceOverlays);
+        SanitizeOverlays(BodyOverlays);
+
+        foreach (var kv in Sculpts)
+        {
+            if (kv.Value == null) { (dropKeys ??= new List<string>()).Add(kv.Key); continue; }
+            kv.Value.VertexDeltas ??= new Dictionary<int, SerializableVector3>();
+            List<int> badVerts = null;
+            foreach (var vkv in kv.Value.VertexDeltas)
+            {
+                var sv = vkv.Value;
+                if (float.IsNaN(sv.x) || float.IsInfinity(sv.x) ||
+                    float.IsNaN(sv.y) || float.IsInfinity(sv.y) ||
+                    float.IsNaN(sv.z) || float.IsInfinity(sv.z))
+                    (badVerts ??= new List<int>()).Add(vkv.Key);
+            }
+            if (badVerts != null) foreach (int idx in badVerts) kv.Value.VertexDeltas.Remove(idx);
+        }
+        if (dropKeys != null) foreach (var k in dropKeys) Sculpts.Remove(k);
+    }
+
+    private static void SanitizeFloatDict(Dictionary<string, float> dict, float fallback)
+    {
+        List<string> bad = null;
+        foreach (var kv in dict)
+            if (float.IsNaN(kv.Value) || float.IsInfinity(kv.Value))
+                (bad ??= new List<string>()).Add(kv.Key);
+        if (bad != null) foreach (var k in bad) dict[k] = fallback;
+    }
+
+    private static void SanitizeOverlays(List<OverlayLayer> list)
+    {
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            var l = list[i];
+            if (l == null) { list.RemoveAt(i); continue; }
+            l.Color = SafeCol(l.Color);
+            l.Opacity = SafeFloat(l.Opacity, 1f);
+            l.Emissive = SafeFloat(l.Emissive, 0f);
+            l.OffsetX = SafeFloat(l.OffsetX, 0f);
+            l.OffsetY = SafeFloat(l.OffsetY, 0f);
+            l.ScaleX = SafeFloat(l.ScaleX, 1f);
+            l.ScaleY = SafeFloat(l.ScaleY, 1f);
+            l.Rotation = SafeFloat(l.Rotation, 0f);
+        }
     }
 
     public void ResetToDefaults()

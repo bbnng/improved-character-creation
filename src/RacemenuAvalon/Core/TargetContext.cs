@@ -140,12 +140,18 @@ public sealed class TargetContext
                 return r;
         }
 
-        // Fallback: renderer with blendshapes (never bind a 0-shape body/clothing mesh as a head in FPP!)
+        // Fallback: renderer with facial blendshapes (never bind a body/clothing mesh like Fpp_Body — which has 1 BodyFat
+        // blendshape — as a head in FPP, or HeroApplier will loop re-applying head morphs/sculpts every 0.25s!).
         KandraRenderer best = null;
-        int bestCount = 0;
+        int bestCount = 3; // real head meshes have dozens of facial blendshapes; body/clothing meshes have 0-2
         foreach (var r in Renderers)
         {
             if (r == null || r.rendererData.mesh == null) continue;
+            string mn = r.rendererData.mesh.Name ?? "";
+            if (mn.IndexOf("body", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                mn.IndexOf("head", StringComparison.OrdinalIgnoreCase) < 0 &&
+                mn.IndexOf("face", StringComparison.OrdinalIgnoreCase) < 0)
+                continue;
             int c = r.rendererData.mesh.blendshapesNames?.Length ?? 0;
             if (c > bestCount)
             {

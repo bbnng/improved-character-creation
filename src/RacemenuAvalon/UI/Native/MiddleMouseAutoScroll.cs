@@ -92,6 +92,20 @@ public sealed class MiddleMouseAutoScroll
         SetCursorState(0);
     }
 
+    /// <summary>Clears any active autoscroll and restores the game cursor (call when detaching the creator UI).</summary>
+    public void Reset()
+    {
+        _target = null;
+        _canvas = null;
+        OwnsMiddleMouse = false;
+        if (IsScrolling)
+        {
+            IsScrolling = false;
+            _cursorState = -1;
+            RestoreGameCursor();
+        }
+    }
+
     private void End()
     {
         _target = null;
