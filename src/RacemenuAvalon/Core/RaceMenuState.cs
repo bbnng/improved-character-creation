@@ -150,9 +150,18 @@ public enum OverlayBlendMode
     Screen = 3
 }
 
+/// <summary>
+/// One of the 10 fixed Tattoo &amp; Overlay slots of a zone (<see cref="RaceMenuState.FaceOverlays"/> /
+/// <see cref="RaceMenuState.BodyOverlays"/>). <see cref="AssetId"/> is a vanilla creator tattoo
+/// (<c>vanilla:face_tattoo:3</c>), a character's own non-creator tattoo (<c>tattooref:...</c>) or a custom disk tattoo /
+/// overlay id. Layers saved before slots existed have no SlotIndex (-1) and are given free slots by
+/// <see cref="TattooSlots.Migrate"/>.
+/// </summary>
 [Serializable]
 public class OverlayLayer
 {
+    /// <summary>0..9 = UI slot 1..10; -1 = legacy layer not yet placed in a slot.</summary>
+    public int SlotIndex = -1;
     public bool Enabled = true;
     public string AssetId = "";
     public SerializableColor Color = new SerializableColor(1f, 1f, 1f, 1f);
@@ -286,13 +295,29 @@ public class VanillaCreatorSelection
 }
 
 /// <summary>
+/// Which half of a character a preset carries / a load touches. Files without a "Scope" field (every preset saved
+/// before scoped presets existed) deserialize as <see cref="Full"/>.
+/// </summary>
+public enum PresetScope
+{
+    Full = 0,
+    Face = 1,
+    Body = 2
+}
+
+/// <summary>
 /// Full RaceMenu Avalon character customization state.
 /// Serialized directly to Presets and Co-Saves.
 /// </summary>
 [Serializable]
 public class RaceMenuState
 {
-    public int FormatVersion = 2;
+    public int FormatVersion = 3; // 3 = 10-slot Tattoo & Overlay layers (older files are migrated by TattooSlots.Migrate)
+
+    /// <summary>What this preset file carries. The live character state is always Full.</summary>
+    [JsonConverter(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]
+    public PresetScope Scope = PresetScope.Full;
+
     public string PresetName = "Untitled";
     public string Author = "";
     public string CreatedUtc = "";
@@ -324,6 +349,7 @@ public class RaceMenuState
         var clone = new RaceMenuState
         {
             FormatVersion = FormatVersion,
+            Scope = Scope,
             PresetName = PresetName,
             Author = Author,
             CreatedUtc = CreatedUtc,
@@ -411,6 +437,7 @@ public class RaceMenuState
         FaceOverlays ??= new List<OverlayLayer>();
         BodyOverlays ??= new List<OverlayLayer>();
         Sculpts ??= new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
+        if (!Enum.IsDefined(typeof(PresetScope), Scope)) Scope = PresetScope.Full;
 
         OverallHeight = SafeFloat(OverallHeight, 1.0f);
         BodyFat = SafeFloat(BodyFat, 0.0f);
@@ -444,6 +471,8 @@ public class RaceMenuState
 
         SanitizeOverlays(FaceOverlays);
         SanitizeOverlays(BodyOverlays);
+        // Legacy single tattoo (vanilla index / custom id / colour override) + unslotted overlays -> 10 tattoo slots
+        TattooSlots.Migrate(this);
 
         foreach (var kv in Sculpts)
         {
@@ -486,6 +515,16 @@ public class RaceMenuState
             l.ScaleX = SafeFloat(l.ScaleX, 1f);
             l.ScaleY = SafeFloat(l.ScaleY, 1f);
             l.Rotation = SafeFloat(l.Rotation, 0f);
+            l.AssetId ??= "";
+            if (l.SlotIndex >= TattooSlots.SlotCount) l.SlotIndex = -1;
+        }
+        // Two layers can never share a slot: the later one is re-placed by TattooSlots.Migrate
+        var seen = new bool[TattooSlots.SlotCount];
+        foreach (var l in list)
+        {
+            if (l.SlotIndex < 0) continue;
+            if (seen[l.SlotIndex]) l.SlotIndex = -1;
+            else seen[l.SlotIndex] = true;
         }
     }
 
@@ -507,5 +546,248 @@ public class RaceMenuState
         FaceOverlays.Clear();
         BodyOverlays.Clear();
         Sculpts.Clear();
+    }
+
+    // =========================================================================================================
+    // Scoped presets (Full / Face / Body): one partition table used for BOTH saving (ExtractScope) and loading (MergeScope)
+    // =========================================================================================================
+
+    /// <summary>
+    /// Body-half blendshape key: anything with fat / body / muscle (the same rule the vanilla face-reset uses), plus the
+    /// remaining MorphEngine "Body" category words (chest, waist, hips...) unless the name is clearly facial.
+    /// </summary>
+    public static bool IsBodyMorphKey(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return false;
+        string l = key.ToLowerInvariant();
+        if (l.Contains("fat") || l.Contains("body") || l.Contains("muscle")) return true;
+        if (l.Contains("eye") || l.Contains("brow") || l.Contains("forehead") || l.Contains("nose") || l.Contains("nostril") ||
+            l.Contains("bridge") || l.Contains("mouth") || l.Contains("lip") || l.Contains("smile") || l.Contains("jaw") ||
+            l.Contains("chin") || l.Contains("cheek") || l.Contains("ear") || l.Contains("temple") || l.Contains("head") ||
+            l.Contains("face") || l.Contains("skull") || l.Contains("neck"))
+            return false;
+        return l.Contains("thin") || l.Contains("chest") || l.Contains("breast") || l.Contains("waist") ||
+               l.Contains("hip") || l.Contains("shoulder") || l.Contains("weight");
+    }
+
+    /// <summary>Head-half sculpt mesh key (same head/face rule SculptEngine.TryFindCompatibleSculpt uses).</summary>
+    public static bool IsHeadSculptKey(string meshKey)
+    {
+        if (string.IsNullOrEmpty(meshKey)) return false;
+        string l = meshKey.ToLowerInvariant();
+        return l.Contains("head") || l.Contains("face");
+    }
+
+    /// <summary>Head-half bone key: Head / Neck (and the facial rig bones that hang off the head: jaw, eyes, tongue, teeth).</summary>
+    public static bool IsHeadBoneKey(string boneKey)
+    {
+        if (string.IsNullOrEmpty(boneKey)) return false;
+        string l = boneKey;
+        int colon = l.LastIndexOf(':');
+        if (colon >= 0 && colon + 1 < l.Length) l = l.Substring(colon + 1);
+        l = l.ToLowerInvariant();
+        return l.Contains("head") || l.Contains("neck") || l.Contains("jaw") || l.Contains("eye") ||
+               l.Contains("tongue") || l.Contains("teeth");
+    }
+
+    /// <summary>
+    /// A standalone copy of just the <paramref name="scope"/> half of this state (with <see cref="Scope"/> set), for saving
+    /// a Face- or Body-only preset: a Face preset never stores body sculpts / proportions, a Body preset never stores head
+    /// sculpts / face sliders. The vanilla Gender index is kept as information only (scoped loads never apply it).
+    /// </summary>
+    public RaceMenuState ExtractScope(PresetScope scope)
+    {
+        if (scope == PresetScope.Full)
+        {
+            var full = Clone();
+            full.Scope = PresetScope.Full;
+            return full;
+        }
+
+        var src = Vanilla ?? new VanillaCreatorSelection();
+        var part = new RaceMenuState
+        {
+            FormatVersion = FormatVersion,
+            Scope = scope,
+            PresetName = PresetName,
+            Author = Author,
+            CreatedUtc = CreatedUtc,
+            CharacterName = CharacterName,
+            Vanilla = new VanillaCreatorSelection { Captured = src.Captured, Gender = src.Gender }
+        };
+        part.Assets.AllowCrossGender = Assets?.AllowCrossGender ?? false;
+        MergeScope(part, this, scope);
+        part.Scope = scope;
+        return part;
+    }
+
+    /// <summary>
+    /// Overwrites the <paramref name="scope"/>-owned half of <paramref name="target"/> with <paramref name="source"/>'s and
+    /// leaves the other half exactly as it was (Full = everything). <paramref name="target"/> keeps its own Scope and save
+    /// identity (CoSaveHeroId); the vanilla Gender is only ever taken by a Full merge.
+    /// </summary>
+    public static void MergeScope(RaceMenuState target, RaceMenuState source, PresetScope scope)
+    {
+        if (target == null || source == null) return;
+        target.Sanitize();
+        // Sanitize() on a live/source state only fills nulls and clamps NaNs - it never drops valid data.
+        source.Sanitize();
+
+        if (scope == PresetScope.Full)
+        {
+            MergeFull(target, source);
+            return;
+        }
+
+        bool face = scope == PresetScope.Face;
+        var sv = source.Vanilla;
+        var tv = target.Vanilla;
+
+        // ---- Vanilla creator indices (only when the preset actually captured them) ----
+        if (sv.Captured)
+        {
+            if (face)
+            {
+                tv.HeadShape = sv.HeadShape;
+                tv.FaceSkin = sv.FaceSkin;
+                tv.Eyebrow = sv.Eyebrow;
+                tv.EyeColor = sv.EyeColor;
+                tv.Hair = sv.Hair;
+                tv.HairColor = sv.HairColor;
+                tv.Beard = sv.Beard;
+                tv.BeardColor = sv.BeardColor;
+                tv.FaceTattoo = sv.FaceTattoo;
+                tv.FaceTattooColor = sv.FaceTattooColor;
+            }
+            else
+            {
+                tv.BodyNormals = sv.BodyNormals;
+                tv.SkinColor = sv.SkinColor;
+                tv.BodyTattoo = sv.BodyTattoo;
+                tv.BodyTattooColor = sv.BodyTattooColor;
+            }
+            tv.Captured = true;
+        }
+
+        // ---- Blendshape morphs: replace only this half's keys ----
+        ReplaceKeys(target.Morphs, source.Morphs, k => IsBodyMorphKey(k) != face, v => v);
+
+        // ---- Sculpts: head meshes for Face, every other mesh for Body ----
+        ReplaceKeys(target.Sculpts, source.Sculpts, k => IsHeadSculptKey(k) == face, v => v?.Clone());
+
+        // ---- Bones: Head / Neck (+ facial rig) for Face, everything else for Body ----
+        ReplaceKeys(target.BoneTransforms, source.BoneTransforms, k => IsHeadBoneKey(k) == face, v => v?.Clone());
+
+        var ta = target.Assets;
+        var sa = source.Assets;
+        var tc = target.Colors;
+        var sc = source.Colors;
+
+        if (face)
+        {
+            target.FaceMorphs.Clear();
+            foreach (var kv in source.FaceMorphs) target.FaceMorphs[kv.Key] = kv.Value;
+
+            ta.HairAssetId = sa.HairAssetId ?? "";
+            ta.BeardAssetId = sa.BeardAssetId ?? "";
+            ta.EyeTextureId = sa.EyeTextureId ?? "";
+            ta.EyebrowAssetId = sa.EyebrowAssetId ?? "";
+            ta.FaceSkinAssetId = sa.FaceSkinAssetId ?? "";
+            ta.FaceTattooAssetId = sa.FaceTattooAssetId ?? "";
+
+            tc.EyeColorEnabled = sc.EyeColorEnabled;
+            tc.EyeColor = sc.EyeColor;
+            tc.EyeEmissive = sc.EyeEmissive;
+            tc.IrisSize = sc.IrisSize;
+            tc.PupilSize = sc.PupilSize;
+            tc.LimbalRingSize = sc.LimbalRingSize;
+            tc.LimbalRingIntensity = sc.LimbalRingIntensity;
+            tc.EyebrowColorEnabled = sc.EyebrowColorEnabled;
+            tc.EyebrowColor = sc.EyebrowColor;
+            tc.SyncEyebrowToHair = sc.SyncEyebrowToHair;
+            tc.HairColor = sc.HairColor.Clone();
+            tc.SyncDyeChannelsToHair = sc.SyncDyeChannelsToHair;
+            tc.HairDyeChannelsDirty = sc.HairDyeChannelsDirty;
+            tc.BeardColor = sc.BeardColor.Clone();
+            tc.SyncBeardToHair = sc.SyncBeardToHair;
+            tc.FaceTattooColor = sc.FaceTattooColor.Clone();
+
+            target.FaceOverlays = CloneOverlays(source.FaceOverlays);
+        }
+        else
+        {
+            target.OverallHeight = source.OverallHeight;
+            target.BodyFat = source.BodyFat;
+            target.GlutesSize = source.GlutesSize;
+            target.DeltoidSize = source.DeltoidSize;
+            target.UpperTorsoSize = source.UpperTorsoSize;
+            target.ChestBustSize = source.ChestBustSize;
+
+            target.MuscleMorphs.Clear();
+            foreach (var kv in source.MuscleMorphs)
+                if (kv.Value != null) target.MuscleMorphs[kv.Key] = kv.Value.Clone();
+
+            ta.BodySkinAssetId = sa.BodySkinAssetId ?? "";
+            ta.BodyTattooAssetId = sa.BodyTattooAssetId ?? "";
+            ta.BodyNormalAssetId = sa.BodyNormalAssetId ?? "";
+
+            tc.SkinColorEnabled = sc.SkinColorEnabled;
+            tc.SkinColor = sc.SkinColor;
+            tc.BodyTattooColor = sc.BodyTattooColor.Clone();
+
+            target.BodyOverlays = CloneOverlays(source.BodyOverlays);
+        }
+    }
+
+    private static void MergeFull(RaceMenuState target, RaceMenuState source)
+    {
+        var copy = source.Clone();
+        target.FormatVersion = copy.FormatVersion;
+        target.PresetName = copy.PresetName;
+        target.Author = copy.Author;
+        target.CreatedUtc = copy.CreatedUtc;
+        target.CharacterName = copy.CharacterName;
+        // An uncaptured (legacy) preset has no vanilla indices: keep the target's so nothing is reset to -1.
+        if (copy.Vanilla.Captured) target.Vanilla = copy.Vanilla;
+        target.Assets = copy.Assets;
+        target.Morphs = copy.Morphs;
+        target.Colors = copy.Colors;
+        target.BoneTransforms = copy.BoneTransforms;
+        target.MuscleMorphs = copy.MuscleMorphs;
+        target.FaceMorphs = copy.FaceMorphs;
+        target.OverallHeight = copy.OverallHeight;
+        target.BodyFat = copy.BodyFat;
+        target.GlutesSize = copy.GlutesSize;
+        target.DeltoidSize = copy.DeltoidSize;
+        target.UpperTorsoSize = copy.UpperTorsoSize;
+        target.ChestBustSize = copy.ChestBustSize;
+        target.FaceOverlays = copy.FaceOverlays;
+        target.BodyOverlays = copy.BodyOverlays;
+        target.Sculpts = copy.Sculpts;
+    }
+
+    /// <summary>Removes every target key the predicate owns, then copies the source's owned keys in.</summary>
+    private static void ReplaceKeys<T>(Dictionary<string, T> target, Dictionary<string, T> source, Func<string, bool> owned, Func<T, T> copy)
+    {
+        List<string> drop = null;
+        foreach (var kv in target)
+            if (owned(kv.Key)) (drop ??= new List<string>()).Add(kv.Key);
+        if (drop != null) foreach (var k in drop) target.Remove(k);
+
+        foreach (var kv in source)
+        {
+            if (!owned(kv.Key)) continue;
+            var v = copy(kv.Value);
+            if (v != null) target[kv.Key] = v;
+        }
+    }
+
+    private static List<OverlayLayer> CloneOverlays(List<OverlayLayer> src)
+    {
+        var list = new List<OverlayLayer>(src?.Count ?? 0);
+        if (src != null)
+            foreach (var l in src)
+                if (l != null) list.Add(l.Clone());
+        return list;
     }
 }

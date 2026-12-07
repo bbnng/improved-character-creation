@@ -423,9 +423,9 @@ return Affine.Mul(in a, in b);
             if (renderer == null) return false;
             // Private mesh copies first (head + the companion body picked below): sculpts must never reach NPCs sharing
             // the assets. While Kandra releases a registered renderer this fails; MeshIsolation.IsolationCompleted re-applies.
-            bool isolated = MeshIsolation.EnsureIsolated(renderer) != MeshIsolation.State.Pending;
+            bool isolated = MeshIsolation.EnsureIsolated(renderer, ctx != null && ctx.IsNpc ? MeshIsolation.NpcReserveFraction : 0.10f) != MeshIsolation.State.Pending;
             if (ctx?.Renderers != null)
-                isolated &= MeshIsolation.EnsureIsolated(ctx.Renderers);
+                isolated &= MeshIsolation.EnsureIsolated(ctx);
             if (!isolated) return false;
 
             var mesh = renderer.rendererData.mesh; // read after isolation: the renderer may have just switched to its copy
@@ -547,8 +547,8 @@ return Affine.Mul(in a, in b);
             _undoStack.Clear();
             _redoStack.Clear();
 
-            // Load any existing sculpt deltas from ActiveState
-            if (Plugin.ActiveState.Sculpts.TryGetValue(mesh.Name, out var saved) && saved.VertexCount == vc)
+            // Load any existing sculpt deltas from ActiveState (exact name, or topology-identical _CharacterCreator_ <-> _Talking_ head match)
+            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, mesh.Name, vc, out var saved))
             {
                 foreach (var kv in saved.VertexDeltas)
                 {
@@ -700,7 +700,7 @@ return Affine.Mul(in a, in b);
 
             // Restore any saved body sculpt deltas BEFORE initial world-space skinning (only mark dirty if actually modified!)
             bool hasSavedBodyDeltas = false;
-            if (Plugin.ActiveState.Sculpts.TryGetValue(bMesh.Name, out var savedBody) && savedBody.VertexCount == bvc && savedBody.VertexDeltas.Count > 0)
+            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, bMesh.Name, bvc, out var savedBody) && savedBody.VertexDeltas.Count > 0)
             {
                 foreach (var kv in savedBody.VertexDeltas)
                 {
@@ -1645,7 +1645,7 @@ return Affine.Mul(in a, in b);
         UpdateSkinnedWorldMesh();
 
         // Pause brush stroking while user is rotating/panning/zooming/resizing or choosing a brush with B
-        if (Plugin.NativeUI.IsBrushPickerOpen || Plugin.NativeUI.ViewportCam.IsZBrushNavigating || Plugin.NativeUI.ViewportCam.IsResizingBrush)
+        if (Plugin.NativeUI.IsBrushPickerOpen || Plugin.NativeUI.IsCameraNavigating || Plugin.NativeUI.IsResizingBrush)
         {
             if (_isStroking && !Input.GetMouseButton(0)) EndStroke();
             _lastRaycastMouse = new Vector3(float.NaN, float.NaN, 0f);
@@ -2739,6 +2739,53 @@ return Affine.Mul(in a, in b);
         return true;
     }
 
+    /// <summary>
+    /// Finds a saved sculpt delta for <paramref name="meshName"/> with matching <paramref name="vertexCount"/>.
+    /// Falls back across topology-identical mesh variants (e.g. CharacterCreator <c>Mesh_FemaleHead_Random_CharacterCreator_...</c>
+    /// and in-world NPC <c>Mesh_FemaleHead_Random_Talking_...</c>, both 8,447 verts) when region and gender match.
+    /// </summary>
+    public static bool TryFindCompatibleSculpt(
+        Dictionary<string, SculptMeshDelta> sculpts,
+        string meshName,
+        int vertexCount,
+        out SculptMeshDelta delta)
+    {
+        delta = null;
+        if (sculpts == null || sculpts.Count == 0 || string.IsNullOrEmpty(meshName) || vertexCount <= 0)
+            return false;
+
+        if (sculpts.TryGetValue(meshName, out var exact) && exact?.VertexDeltas != null && exact.VertexCount == vertexCount)
+        {
+            delta = exact;
+            return true;
+        }
+
+        string lower = meshName.ToLowerInvariant();
+        bool wantHead = lower.Contains("head") || lower.Contains("face");
+        bool wantBody = !wantHead && lower.Contains("body");
+        if (!wantHead && !wantBody) return false;
+
+        bool wantFemale = lower.Contains("female");
+        bool wantMale = !wantFemale && lower.Contains("male");
+
+        foreach (var kv in sculpts)
+        {
+            var cand = kv.Value;
+            if (cand?.VertexDeltas == null || cand.VertexDeltas.Count == 0 || cand.VertexCount != vertexCount)
+                continue;
+            string kl = (kv.Key ?? "").ToLowerInvariant();
+            bool isHead = kl.Contains("head") || kl.Contains("face");
+            bool isBody = !isHead && kl.Contains("body");
+            if (wantHead != isHead || wantBody != isBody) continue;
+            bool isFemale = kl.Contains("female");
+            bool isMale = !isFemale && kl.Contains("male");
+            if ((wantFemale && isMale) || (wantMale && isFemale)) continue;
+            delta = cand;
+            return true;
+        }
+        return false;
+    }
+
     public static bool HasAnySculptDeltas(RaceMenuState state)
     {
         if (state?.Sculpts == null || state.Sculpts.Count == 0) return false;
@@ -2784,8 +2831,7 @@ return Affine.Mul(in a, in b);
         if (headSame && bodySame)
         {
             Array.Clear(_deltas, 0, _vertexCount);
-            if (state.Sculpts != null && state.Sculpts.TryGetValue(_activeMeshName, out var hSaved) &&
-                hSaved?.VertexDeltas != null && hSaved.VertexCount == _vertexCount)
+            if (TryFindCompatibleSculpt(state.Sculpts, _activeMeshName, _vertexCount, out var hSaved))
             {
                 foreach (var kv in hSaved.VertexDeltas)
                     if (kv.Key >= 0 && kv.Key < _vertexCount) _deltas[kv.Key] = kv.Value;
@@ -2793,8 +2839,7 @@ return Affine.Mul(in a, in b);
             if (_bodyDeltas != null && _bodyVertCount > 0 && !string.IsNullOrEmpty(_bodyMeshName))
             {
                 Array.Clear(_bodyDeltas, 0, _bodyVertCount);
-                if (state.Sculpts != null && state.Sculpts.TryGetValue(_bodyMeshName, out var bSaved) &&
-                    bSaved?.VertexDeltas != null && bSaved.VertexCount == _bodyVertCount)
+                if (TryFindCompatibleSculpt(state.Sculpts, _bodyMeshName, _bodyVertCount, out var bSaved))
                 {
                     foreach (var kv in bSaved.VertexDeltas)
                         if (kv.Key >= 0 && kv.Key < _bodyVertCount) _bodyDeltas[kv.Key] = kv.Value;

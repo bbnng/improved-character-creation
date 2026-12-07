@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Awaken.Kandra;
+using Awaken.Kandra.AnimationPostProcess;
 using Awaken.Kandra.Data;
 using Awaken.Kandra.Managers;
 using Awaken.TG.Main.Fights.NPCs;
+using Awaken.TG.Main.Heroes;
 using HarmonyLib;
 using RacemenuAvalon.Core;
 using Unity.Collections;
@@ -110,6 +112,37 @@ public sealed class BoneTransformEngine
     private Vector3[] _previewWorldPos = Array.Empty<Vector3>();
     private float3x4[] _previewMatrices = Array.Empty<float3x4>();
 
+    // GPU-injection scratch for the primary rig. Kept apart from _scratchMatrices (the transform-based per-frame cache
+    // used by SculptEngine / CustomMeshAttach / held-item anchors) so the injection never overwrites that cache.
+    private Vector3[] _injectWorldPos = Array.Empty<Vector3>();
+    private float3x4[] _injectMatrices = Array.Empty<float3x4>();
+
+    // Primary rig bone lookup by Transform instance ID (IL2CPP-safe: interop wrappers are not reference-stable).
+    private readonly Dictionary<int, int> _boneIndexByInstanceId = new Dictionary<int, int>();
+    // Same lookup + per-frame final matrices for the preview rig (Inventory / Character Sheet HeroRenderer)
+    private readonly Dictionary<int, int> _previewBoneIndexByInstanceId = new Dictionary<int, int>();
+    private Vector3[] _previewAnchorPos = Array.Empty<Vector3>();
+    private float3x4[] _previewAnchorMatrices = Array.Empty<float3x4>();
+    private int _previewAnchorFrame = -1;
+
+    /// <summary>
+    /// A weapon socket (HeroBodyData.mainHand / offHand) that RaceMenu shifts so held items stay in the hand the player SEES.
+    /// Bone edits only change the GPU skinning matrices, while weapons, bows, shields and hand VFX hang off the Unity
+    /// socket Transforms. Without this, Overall Height / Shoulder Width / Hands scale draw the hand somewhere the weapon
+    /// is not. The shift is delta-tracked so anything else that writes the socket (the game re-zeroes it after a ragdoll,
+    /// other mods) is respected instead of overwritten.
+    /// </summary>
+    private sealed class HeldItemAnchor
+    {
+        public Transform Socket;
+        public int SocketId;
+        public bool Preview;      // socket of the Inventory / Character Sheet preview body, not the world hero
+        public Vector3 Applied;
+        public Vector3 Written;
+    }
+
+    private readonly List<HeldItemAnchor> _heldAnchors = new List<HeldItemAnchor>(2);
+
     private static AccessTools.FieldRef<RigManager, uint> _refBonesInFlight;
     private static AccessTools.FieldRef<RigManager, JobHandle> _refReadTransform;
     private static AccessTools.FieldRef<RigManager, NativeArray<Bone>> _refInputBonesArray;
@@ -141,10 +174,14 @@ public sealed class BoneTransformEngine
             _boneMeta.Length > 0 && ctx.Rig != null && ctx.Rig.bones != null && _boneMeta.Length == ctx.Rig.bones.Length)
             return;
 
+        if (!RuntimeCompat.Same(_cachedRig, ctx.Rig))
+            ReleaseHeldItemAnchors();
+
         _cachedRig = ctx.Rig;
         _cachedRoot = ctx.RootObject.transform;
         _availableBones.Clear();
         _boneNameToIndex.Clear();
+        _boneIndexByInstanceId.Clear();
         _preparedFrame = -1;
         _preparedRig = null;
 
@@ -158,6 +195,16 @@ public sealed class BoneTransformEngine
         int count = _boneMeta.Length;
         _scratchWorldPos = new Vector3[count];
         _scratchMatrices = new float3x4[count];
+        _injectWorldPos = new Vector3[count];
+        _injectMatrices = new float3x4[count];
+        var rigBones = _cachedRig.bones;
+        for (int i = 0; i < rigBones.Length; i++)
+        {
+            var t = rigBones[i];
+            if (t == null) continue;
+            int id = t.GetInstanceID();
+            if (!_boneIndexByInstanceId.ContainsKey(id)) _boneIndexByInstanceId[id] = i;
+        }
 
         _availableBones.Sort(StringComparer.OrdinalIgnoreCase);
         Plugin.Log.LogInfo($"[Bones] Bound rig ({count} bones, hasBreast={_hasBreastBones}, fwdSign={_forwardSign:+0;-0}).");
@@ -181,12 +228,29 @@ public sealed class BoneTransformEngine
         int count = _previewBoneMeta.Length;
         _previewWorldPos = new Vector3[count];
         _previewMatrices = new float3x4[count];
+        BuildPreviewBoneLookup();
     }
 
     public void ClearPreviewRig()
     {
         _previewRig = null;
         _previewBoneMeta = Array.Empty<BoneMeta>();
+        _previewBoneIndexByInstanceId.Clear();
+        _previewAnchorFrame = -1;
+    }
+
+    private void BuildPreviewBoneLookup()
+    {
+        _previewBoneIndexByInstanceId.Clear();
+        _previewAnchorFrame = -1;
+        var bones = _previewRig != null ? _previewRig.bones : null;
+        if (bones == null) return;
+        for (int i = 0; i < bones.Length; i++)
+        {
+            if (bones[i] == null) continue;
+            int id = bones[i].GetInstanceID();
+            if (!_previewBoneIndexByInstanceId.ContainsKey(id)) _previewBoneIndexByInstanceId[id] = i;
+        }
     }
 
     private static void BuildRigMeta(KandraRig rig, out BoneMeta[] boneMeta, out float forwardSign, out bool hasBreast,
@@ -869,6 +933,7 @@ public sealed class BoneTransformEngine
         state.ChestBustSize = 1.0f;
         state.BoneTransforms.Clear();
         state.MuscleMorphs.Clear();
+        ReleaseHeldItemAnchors();
         if (Plugin.Target.IsValid)
         {
             ApplyBodyFatBlendshape(Plugin.Target, 0f);
@@ -909,13 +974,45 @@ public sealed class BoneTransformEngine
                 RefreshRig(Plugin.Target, force: true);
         }
 
-        ComputeRigMatrices(rig, _boneMeta, _forwardSign, ref _scratchWorldPos, ref _scratchMatrices);
+        ComputeRigMatrices(rig, _boneMeta, _forwardSign, ref _scratchWorldPos, ref _scratchMatrices,
+            default, 0, 0, false, IsFirstPersonGameplayRig(rig));
         _preparedFrame = Time.frameCount;
         _preparedRig = rig;
     }
 
+    /// <summary>
+    /// True while <paramref name="rig"/> is the world hero's FIRST-PERSON body (arms in front of the gameplay camera).
+    /// The FPP camera, the FPP arm animations, the weapons and every first-person mod (First Person Arms Adjuster, VFPB)
+    /// are authored around the vanilla arm placement, so the edits that MOVE bones through space (floor-anchored Overall
+    /// Height, Shoulder Width arm shift) are skipped there: they would only lift / spread the arms away from the camera
+    /// and the weapons in them. Girth, body fat and per-bone shape edits still apply.
+    /// </summary>
+    private bool IsFirstPersonGameplayRig(KandraRig rig)
+    {
+        if (rig == null || !RuntimeCompat.Same(rig, _cachedRig)) return false;
+        try
+        {
+            var ctx = Plugin.Target;
+            if (ctx == null || ctx.IsCharacterCreator || ctx.IsNpc) return false;
+            var hero = Hero.Current;
+            if (hero == null || hero.HasBeenDiscarded) return false;
+            return !Hero.TppActive;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <param name="baseBones">When <paramref name="useBaseBones"/> is set: Kandra's collected bone buffer. Each bone's
+    /// starting matrix is then taken from it (index <paramref name="baseStart"/> + i) instead of re-reading the Transform,
+    /// so whatever other mods wrote into the buffer after Kandra's collection (First Person Arms Adjuster's camera-space
+    /// offset and shoulder retraction, ...) is preserved and our edits are composed ON TOP of it, and the body keeps the
+    /// exact pose snapshot the weapons / cloth / culling were built from.</param>
+    /// <param name="firstPersonSafe">Skip the bone-MOVING edits (height, shoulder span) - see <see cref="IsFirstPersonGameplayRig"/>.</param>
     private static void ComputeRigMatrices(KandraRig rig, BoneMeta[] boneMeta, float forwardSign,
-        ref Vector3[] scratchWorldPos, ref float3x4[] scratchMatrices)
+        ref Vector3[] scratchWorldPos, ref float3x4[] scratchMatrices,
+        NativeArray<Bone> baseBones, int baseStart, int baseLimit, bool useBaseBones, bool firstPersonSafe)
     {
         Transform[] bones = rig.bones;
         int count = bones.Length;
@@ -926,7 +1023,7 @@ public sealed class BoneTransformEngine
         }
 
         var state = Plugin.ActiveState;
-        float height = state != null ? Mathf.Clamp(state.OverallHeight, 0.60f, 1.50f) : 1.0f;
+        float height = state != null && !firstPersonSafe ? Mathf.Clamp(state.OverallHeight, 0.60f, 1.50f) : 1.0f;
         float fat = state != null ? Mathf.Clamp(state.BodyFat, -0.50f, 1.00f) : 0.0f;
 
         Transform rigTf = rig.transform;
@@ -939,7 +1036,7 @@ public sealed class BoneTransformEngine
         bool hasBoneEntries = state != null && state.BoneTransforms != null && state.BoneTransforms.Count > 0;
         float shoulderSpanShiftL = 0f;
         float shoulderSpanShiftR = 0f;
-        if (hasBoneEntries && boneMeta.Length == count)
+        if (hasBoneEntries && !firstPersonSafe && boneMeta.Length == count)
         {
             for (int i = 0; i < count; i++)
             {
@@ -956,6 +1053,7 @@ public sealed class BoneTransformEngine
         }
 
         // Pass 1: Read pristine posed world matrices (preserving Kandra's exact native bone scale — ZERO jump at 100%!)
+        int refBone = -1;
         for (int i = 0; i < count; i++)
         {
             var t = bones[i];
@@ -965,10 +1063,27 @@ public sealed class BoneTransformEngine
                 scratchWorldPos[i] = Vector3.zero;
                 continue;
             }
-            var m = MatrixToAffine3x4(t.localToWorldMatrix);
+            float3x4 m;
+            int bi = baseStart + i;
+            if (useBaseBones && bi >= 0 && bi < baseLimit)
+            {
+                m = baseBones[bi].boneTransform;
+                if (refBone < 0 || (boneMeta.Length == count && boneMeta[i].Role == AnatomicalRole.Hips && boneMeta[refBone].Role != AnatomicalRole.Hips))
+                    refBone = i;
+            }
+            else
+            {
+                m = MatrixToAffine3x4(t.localToWorldMatrix);
+            }
             scratchMatrices[i] = m;
             scratchWorldPos[i] = new Vector3(m.c3.x, m.c3.y, m.c3.z);
         }
+
+        // The collected buffer may already carry a whole-body translation from another mod (or from a LateUpdate move
+        // of the hero after Kandra's collection): carry the floor pivot along with it so Overall Height scales the body
+        // around its own feet instead of also scaling that translation.
+        if (refBone >= 0 && bones[refBone] != null)
+            floorPivot += scratchWorldPos[refBone] - bones[refBone].position;
 
         if (state != null && boneMeta.Length == count)
         {
@@ -1228,11 +1343,21 @@ public sealed class BoneTransformEngine
         if (!arr.IsCreated) return;
         int limit = Mathf.Min(arr.Length, (int)inFlight);
 
+        // Compose on top of what Kandra collected (plus anything other mods added to the buffer after the collection)
+        // instead of re-reading every Transform at render time and overwriting the buffer: re-reading wiped First Person
+        // Arms Adjuster's late camera-space body offset (its weapons kept the offset -> weapons floating ahead of the
+        // hands) and could render the body from a different pose snapshot than the weapons / cloth / culling.
         if (hasPrimary && _cachedRig.bones != null)
         {
-            _preparedFrame = -1;
-            PrepareFrameMatrices(_cachedRig);
-            WriteRigMatrices(arr, limit, _cachedRig.bones, _scratchMatrices, primaryStart, primaryLen);
+            if (_cachedRig.bones.Length != _boneMeta.Length && Plugin.Target.Rig == _cachedRig)
+                RefreshRig(Plugin.Target, force: true);
+            if (_boneMeta.Length == _cachedRig.bones.Length)
+            {
+                int len = Mathf.Min(_cachedRig.bones.Length, primaryLen);
+                ComputeRigMatrices(_cachedRig, _boneMeta, _forwardSign, ref _injectWorldPos, ref _injectMatrices,
+                    arr, primaryStart, Mathf.Min(limit, primaryStart + len), true, IsFirstPersonGameplayRig(_cachedRig));
+                WriteRigMatrices(arr, limit, _cachedRig.bones, _injectMatrices, primaryStart, primaryLen);
+            }
         }
 
         if (hasPreview && _previewRig.bones != null)
@@ -1244,9 +1369,210 @@ public sealed class BoneTransformEngine
                 _previewWorldPos = new Vector3[pvCount];
                 _previewMatrices = new float3x4[pvCount];
             }
-            ComputeRigMatrices(_previewRig, _previewBoneMeta, _previewForwardSign, ref _previewWorldPos, ref _previewMatrices);
+            int pvLen = Mathf.Min(_previewRig.bones.Length, previewLen);
+            ComputeRigMatrices(_previewRig, _previewBoneMeta, _previewForwardSign, ref _previewWorldPos, ref _previewMatrices,
+                arr, previewStart, Mathf.Min(limit, previewStart + pvLen), true, false);
             WriteRigMatrices(arr, limit, _previewRig.bones, _previewMatrices, previewStart, previewLen);
         }
+    }
+
+    /// <summary>
+    /// Keeps the hero's weapon sockets (HeroBodyData.mainHand / offHand) in the hand the player sees. Runs in
+    /// RigManager.CollectBoneMatrices' prefix: after animation, before Kandra reads the bones (so a Kandra-skinned bow under
+    /// the socket follows in the same frame) and before the Drake weapon render entities are synced from their Transforms.
+    /// Only the socket's POSITION moves (by exactly how far RaceMenu's bone edits move the skinned hand point it sits on);
+    /// rotation and scale are untouched, so weapons keep their size. Releases the shift as soon as nothing moves the hand.
+    /// </summary>
+    public void UpdateHeldItemAnchors()
+    {
+        Transform main = null, off = null, pvMain = null, pvOff = null;
+        try
+        {
+            if (HasActiveOverrides && _cachedRig != null && _cachedRig.bones != null && _boneMeta.Length == _cachedRig.bones.Length)
+            {
+                var ctx = Plugin.Target;
+                if (ctx != null && ctx.IsValid && !ctx.IsCharacterCreator && !ctx.IsNpc && RuntimeCompat.Same(ctx.Rig, _cachedRig))
+                {
+                    var hero = Hero.Current;
+                    var controller = hero != null && !hero.HasBeenDiscarded ? hero.VHeroController : null;
+                    var body = controller != null && !controller.InBodyLoading ? controller.BodyData : null;
+                    if (body != null)
+                    {
+                        main = body.mainHand;
+                        off = body.offHand;
+                    }
+                }
+            }
+        }
+        catch
+        {
+            main = null;
+            off = null;
+        }
+
+        // Inventory / Character Sheet preview: the HeroRenderer body carries its own tagged weapon sockets
+        // (VHeroRendererBase.MainHandSocket / OffHandSocket), separate from the world hero's HeroBodyData.
+        try
+        {
+            if (HasActiveOverrides && _previewRig != null && !RuntimeCompat.Same(_previewRig, _cachedRig) &&
+                _previewRig.bones != null && _previewBoneMeta.Length == _previewRig.bones.Length)
+            {
+                if (_previewBoneIndexByInstanceId.Count == 0) BuildPreviewBoneLookup();
+                var view = _previewRig.GetComponentInParent<Awaken.TG.Main.UI.HeroRendering.VHeroRendererBase>();
+                if (view != null)
+                {
+                    pvMain = view.MainHandSocket;
+                    pvOff = view.OffHandSocket;
+                }
+            }
+        }
+        catch
+        {
+            pvMain = null;
+            pvOff = null;
+        }
+
+        int mainId = main != null ? main.GetInstanceID() : 0;
+        int offId = off != null ? off.GetInstanceID() : 0;
+        int pvMainId = pvMain != null ? pvMain.GetInstanceID() : 0;
+        int pvOffId = pvOff != null ? pvOff.GetInstanceID() : 0;
+        for (int i = _heldAnchors.Count - 1; i >= 0; i--)
+        {
+            var a = _heldAnchors[i];
+            if (a.Socket == null)
+            {
+                _heldAnchors.RemoveAt(i);
+                continue;
+            }
+            if (a.SocketId != 0 && (a.SocketId == mainId || a.SocketId == offId || a.SocketId == pvMainId || a.SocketId == pvOffId)) continue;
+            ReleaseAnchor(a);
+            _heldAnchors.RemoveAt(i);
+        }
+
+        // Ensure Kandra's AnimationPostProcessingJob (scheduled right before CollectBoneMatrices) has finished writing
+        // bone Transforms before we read bone localToWorldMatrix or update weapon socket localPosition.
+        if (main != null || off != null || pvMain != null || pvOff != null)
+        {
+            try { AnimationPostProcessingService.JobHandle.Complete(); } catch { }
+        }
+
+        if (main != null) DriveAnchor(main, mainId, false);
+        if (off != null && offId != mainId) DriveAnchor(off, offId, false);
+        if (pvMain != null) DriveAnchor(pvMain, pvMainId, true);
+        if (pvOff != null && pvOffId != pvMainId) DriveAnchor(pvOff, pvOffId, true);
+    }
+
+    /// <summary>Puts every shifted socket back (rig rebind, mod shutdown).</summary>
+    public void ReleaseHeldItemAnchors()
+    {
+        for (int i = 0; i < _heldAnchors.Count; i++)
+        {
+            try { ReleaseAnchor(_heldAnchors[i]); } catch { }
+        }
+        _heldAnchors.Clear();
+    }
+
+    private static void ReleaseAnchor(HeldItemAnchor a)
+    {
+        var s = a.Socket;
+        if (s == null) return;
+        Vector3 cur = s.localPosition;
+        // Only undo our own shift: if something else rewrote the socket since, its value wins.
+        if ((cur - a.Written).sqrMagnitude < 1e-12f)
+            s.localPosition = cur - a.Applied;
+    }
+
+    private void DriveAnchor(Transform socket, int socketId, bool preview)
+    {
+        HeldItemAnchor a = null;
+        for (int i = 0; i < _heldAnchors.Count; i++)
+        {
+            if (_heldAnchors[i].SocketId == socketId) { a = _heldAnchors[i]; break; }
+        }
+
+        Vector3 cur = socket.localPosition;
+        Vector3 baseLocal = cur;
+        if (a != null && (cur - a.Written).sqrMagnitude < 1e-12f)
+            baseLocal = cur - a.Applied;
+
+        Vector3 applied = Vector3.zero;
+        if (TryComputeAnchorShift(socket, baseLocal, preview, out Vector3 worldShift))
+        {
+            var parent = socket.parent;
+            applied = parent != null ? parent.InverseTransformVector(worldShift) : worldShift;
+            if (float.IsNaN(applied.x) || float.IsNaN(applied.y) || float.IsNaN(applied.z) ||
+                float.IsInfinity(applied.x) || float.IsInfinity(applied.y) || float.IsInfinity(applied.z))
+                applied = Vector3.zero;
+        }
+
+        if (applied.sqrMagnitude < 1e-12f)
+        {
+            if (a != null)
+            {
+                if ((cur - baseLocal).sqrMagnitude > 0f) socket.localPosition = baseLocal;
+                _heldAnchors.Remove(a);
+            }
+            return;
+        }
+
+        Vector3 next = baseLocal + applied;
+        if ((next - cur).sqrMagnitude > 1e-14f) socket.localPosition = next;
+        if (a == null)
+        {
+            a = new HeldItemAnchor { Socket = socket, SocketId = socketId, Preview = preview };
+            _heldAnchors.Add(a);
+        }
+        a.Applied = applied;
+        a.Written = socket.localPosition;
+    }
+
+    /// <summary>
+    /// World-space distance RaceMenu's bone edits move the skinned hand point under <paramref name="socket"/>: the
+    /// socket's un-shifted position expressed in its owning rig bone's frame, re-evaluated through that bone's FINAL
+    /// (edited) matrix. Exactly the displacement a vertex fully weighted to that bone at the socket's position gets.
+    /// </summary>
+    private bool TryComputeAnchorShift(Transform socket, Vector3 baseLocal, bool preview, out Vector3 worldShift)
+    {
+        worldShift = Vector3.zero;
+        var rig = preview ? _previewRig : _cachedRig;
+        var lookup = preview ? _previewBoneIndexByInstanceId : _boneIndexByInstanceId;
+        if (rig == null || rig.bones == null) return false;
+        if (lookup.ContainsKey(socket.GetInstanceID())) return false; // a skinning bone itself: already edited on the GPU
+
+        int bone = -1;
+        for (var p = socket.parent; p != null; p = p.parent)
+        {
+            if (lookup.TryGetValue(p.GetInstanceID(), out int idx)) { bone = idx; break; }
+        }
+        if (bone < 0 || bone >= rig.bones.Length || rig.bones[bone] == null) return false;
+
+        float3x4[] finals;
+        if (preview)
+        {
+            if (_previewBoneMeta.Length != rig.bones.Length) return false;
+            if (_previewAnchorFrame != Time.frameCount || _previewAnchorMatrices.Length < rig.bones.Length)
+            {
+                ComputeRigMatrices(rig, _previewBoneMeta, _previewForwardSign, ref _previewAnchorPos, ref _previewAnchorMatrices,
+                    default, 0, 0, false, false);
+                _previewAnchorFrame = Time.frameCount;
+            }
+            finals = _previewAnchorMatrices;
+        }
+        else
+        {
+            PrepareFrameMatrices(rig);
+            finals = _scratchMatrices;
+        }
+        if (bone >= finals.Length) return false;
+
+        Matrix4x4 pristine = rig.bones[bone].localToWorldMatrix;
+        if (Mathf.Abs(pristine.determinant) < 1e-12f) return false; // e.g. hidden FPP legs (zero scale)
+        var parent = socket.parent;
+        Vector3 world = parent != null ? parent.TransformPoint(baseLocal) : baseLocal;
+        Vector3 local = pristine.inverse.MultiplyPoint3x4(world);
+        Vector3 moved = Affine.ToMatrix(in finals[bone]).MultiplyPoint3x4(local);
+        worldShift = moved - world;
+        return worldShift.sqrMagnitude > 1e-12f;
     }
 
     private static void WriteRigMatrices(NativeArray<Bone> arr, int limit, Transform[] bones, float3x4[] matrices, int start, int regionLen)

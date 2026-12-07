@@ -572,6 +572,30 @@ public sealed class CustomAssetRegistry
         return MakeTexture(o, w, h, true, "RM_Overlay_" + Path.GetFileNameWithoutExtension(e.FilePath));
     });
 
+    /// <summary>
+    /// Coverage texture (white RGB, coverage in alpha) of any custom disk tattoo or overlay for the Tattoo &amp; Overlay
+    /// slots. Tattoos use the same coverage rule as their Channel C mask; a "packed" (expert RGBA) tattoo contributes its
+    /// Channel C (Blue) ink.
+    /// </summary>
+    public Texture2D GetSlotCoverage(AssetEntry e)
+    {
+        if (e == null) return null;
+        bool isTattoo = e.Category == CustomAssetCategory.FaceTattoo || e.Category == CustomAssetCategory.BodyTattoo;
+        if (!isTattoo || !string.Equals(e.Meta?.maskMode, "packed", StringComparison.OrdinalIgnoreCase))
+            return GetOverlayCoverage(e);
+        return GetProcessed(e, "packedcov", () =>
+        {
+            var px = ReadPixels(e.FilePath, out int w, out int h);
+            if (px == null) return null;
+            for (int i = 0; i < px.Length; i++)
+            {
+                byte cov = px[i].b;
+                px[i].r = 255; px[i].g = 255; px[i].b = 255; px[i].a = cov;
+            }
+            return MakeTexture(px, w, h, true, "RM_TattooCov_" + Path.GetFileNameWithoutExtension(e.FilePath));
+        });
+    }
+
     public Texture2D GetIrisTexture(AssetEntry e) => GetProcessed(e, "iris", () =>
     {
         var px = ReadPixels(e.FilePath, out int w, out int h);
@@ -1073,6 +1097,9 @@ public sealed class CustomAssetRegistry
     public async UniTask ApplyAssetAsync(TargetContext ctx, RaceMenuState state, AssetEntry entry)
     {
         if (ctx == null || !ctx.IsValid || entry == null) return;
+        // NPCs: vanilla template parts would overwrite the NPC's own (saved) BodyFeatures for good - only disk assets,
+        // which RaceMenu layers on top non-destructively, are offered there.
+        if (ctx.IsNpc && entry.Source == AssetSourceKind.VanillaTemplate) return;
         switch (entry.Category)
         {
             case CustomAssetCategory.Hair:
@@ -1354,6 +1381,12 @@ public sealed class CustomAssetRegistry
 
     private static void HideVanillaMesh(TargetContext ctx, bool isBeard)
     {
+        if (ctx != null && ctx.IsNpc)
+        {
+            // Never clear an NPC's saved Hair / Beard feature (it could not be restored after a save): hide its renderers.
+            SetNpcVanillaHairHidden(ctx, isBeard, hidden: true);
+            return;
+        }
         var f = ctx.Features;
         if (f == null) return;
         if (isBeard) { if (f.Beard != null) f.Beard = null; }
@@ -1377,9 +1410,49 @@ public sealed class CustomAssetRegistry
         }
     }
 
+    /// <summary>
+    /// Hides / shows the NPC's own (vanilla) hair or beard renderers without touching its saved BodyFeatures. The game
+    /// respawns them visible after a reload / re-stream; the NPC apply pipeline hides them again while a custom part is worn.
+    /// </summary>
+    public static void SetNpcVanillaHairHidden(TargetContext ctx, bool isBeard, bool hidden)
+    {
+        if (ctx?.RootObject == null) return;
+        try
+        {
+            foreach (var hc in ctx.RootObject.GetComponentsInChildren<HairController>(true))
+            {
+                if (hc == null || hc.IsBeard != isBeard) continue;
+                if (hc.GetComponentInParent<RmCustomMeshFollower>() != null) continue;
+                foreach (var kr in hc.GetComponentsInChildren<KandraRenderer>(true))
+                    if (kr != null && kr.enabled == hidden) kr.enabled = !hidden;
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Assets] NPC hair visibility toggle failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Puts back everything an NPC wore before RaceMenu touched it (custom meshes removed, vanilla hair shown).</summary>
+    public void RestoreNpcVanilla(TargetContext ctx)
+    {
+        if (ctx == null || !ctx.IsNpc) return;
+        RemoveCustomAttachedMesh(ctx, isBeard: false);
+        RemoveCustomAttachedMesh(ctx, isBeard: true);
+        SetNpcVanillaHairHidden(ctx, isBeard: false, hidden: false);
+        SetNpcVanillaHairHidden(ctx, isBeard: true, hidden: false);
+        ClearCustomTattooFromMaterials(ctx, true);
+        ClearCustomTattooFromMaterials(ctx, false);
+    }
+
     private async UniTask RestoreVanillaHairOrBeardAsync(TargetContext ctx, RaceMenuState state, bool isBeard)
     {
         RemoveCustomAttachedMesh(ctx, isBeard);
+        if (ctx.IsNpc)
+        {
+            SetNpcVanillaHairHidden(ctx, isBeard, hidden: false);
+            return;
+        }
         var tpl = TargetContext.GetTemplate();
         if (tpl == null || ctx.Features == null) return;
         Gender g = ctx.CurrentGender;
@@ -1830,6 +1903,13 @@ public sealed class CustomAssetRegistry
 
     private static void RestoreVanillaEyebrow(TargetContext ctx, RaceMenuState state)
     {
+        if (ctx.IsNpc)
+        {
+            // Re-spawn the NPC's own eyebrow feature (identical copy): vanilla rewrites its texture on the material
+            var nf = ctx.Features;
+            if (nf?.Eyebrows != null) nf.Eyebrows = nf.Eyebrows.Copy();
+            return;
+        }
         var tpl = TargetContext.GetTemplate();
         if (tpl == null || ctx.Features == null) return;
         int idx = ctx.ActiveCreator != null ? ctx.ActiveCreator.GetEyebrowIndex() : (state?.Vanilla?.Captured ?? false ? state.Vanilla.Eyebrow : -1);
@@ -1915,7 +1995,7 @@ public sealed class CustomAssetRegistry
             if (isFace)
             {
                 var tpl = TargetContext.GetTemplate();
-                int idx = ctx.ActiveCreator != null ? ctx.ActiveCreator.GetFaceSkinIndex() : (state?.Vanilla?.Captured ?? false ? state.Vanilla.FaceSkin : -1);
+                int idx = ctx.ActiveCreator != null ? ctx.ActiveCreator.GetFaceSkinIndex() : (!ctx.IsNpc && (state?.Vanilla?.Captured ?? false) ? state.Vanilla.FaceSkin : -1);
                 if (tpl != null && idx >= 0 && idx < tpl.FaceSkinCount)
                     f.FaceSkin = await f.ChangeMutableFeatureAsync(f.FaceSkin, RuntimeCompat.NewFaceSkin(tpl.FaceSkin(ctx.CurrentGender, idx)));
                 else if (f.FaceSkin != null)
@@ -1954,9 +2034,14 @@ public sealed class CustomAssetRegistry
             return;
         }
 
-        // Custom: release the vanilla tattoo feature (its cleanup clears the slot) and own the mask slot ourselves
-        if (isFace) { if (ctx.Features.FaceTattoo != null) ctx.Features.FaceTattoo = null; }
-        else if (ctx.Features.BodyTattoo != null) ctx.Features.BodyTattoo = null;
+        // Custom: release the vanilla tattoo feature (its cleanup clears the slot) and own the mask slot ourselves.
+        // NPCs keep their saved tattoo feature (it could not be restored after a save); the custom mask is layered on the
+        // material and re-applied by the NPC pipeline whenever the NPC respawns.
+        if (!ctx.IsNpc)
+        {
+            if (isFace) { if (ctx.Features.FaceTattoo != null) ctx.Features.FaceTattoo = null; }
+            else if (ctx.Features.BodyTattoo != null) ctx.Features.BodyTattoo = null;
+        }
         SetCustomTattooOnMaterials(ctx, state, entry, isFace);
     }
 
@@ -2033,6 +2118,15 @@ public sealed class CustomAssetRegistry
 
     private static void RestoreVanillaTattoo(TargetContext ctx, RaceMenuState state, bool isFace)
     {
+        if (ctx.IsNpc)
+        {
+            // Re-spawn the NPC's own tattoo (identical copy) so vanilla writes its mask back into the cleared slot
+            var nf = ctx.Features;
+            if (nf == null) return;
+            if (isFace) { if (nf.FaceTattoo != null) nf.FaceTattoo = nf.FaceTattoo.Copy(); }
+            else if (nf.BodyTattoo != null) nf.BodyTattoo = nf.BodyTattoo.Copy();
+            return;
+        }
         var tpl = TargetContext.GetTemplate();
         if (tpl == null || ctx.Features == null) return;
         var cc = ctx.ActiveCreator;

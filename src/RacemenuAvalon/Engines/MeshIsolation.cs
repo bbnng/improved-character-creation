@@ -30,7 +30,11 @@ namespace RacemenuAvalon.Engines;
 ///
 /// Lifetime: a clone lives as long as its renderer shows it. Once the renderer is destroyed (preview closed, gear
 /// unequipped, body reloaded) and Kandra no longer has the clone resident, it is destroyed and dropped from every cache.
-/// Per-renderer by design, so any character (the hero, previews, later NPCs in the NPC Editor add-on) can use it.
+/// Per-renderer by design, so any character (the hero, previews, NPCs in the NPC Editor) can use it.
+///
+/// NPCs (<see cref="EnsureIsolated(TargetContext)"/>): only the renderer groups that will really receive GPU vertex writes
+/// are copied, with a much larger pool reserve (<see cref="NpcReserveFraction"/>), and <see cref="Release"/> swaps a renderer
+/// back to the shared asset when an NPC is reset or no longer needs that copy.
 /// </summary>
 public static class MeshIsolation
 {
@@ -57,6 +61,7 @@ public static class MeshIsolation
         public KandraMesh Clone;
         public int CloneId;
         public bool Pending;
+        public bool Reverting;     // swapping the renderer BACK to its shared Source mesh (Release)
         public bool DisabledByUs;
         public bool Refused;
         public int PendingSinceFrame;
@@ -85,6 +90,9 @@ public static class MeshIsolation
 
     private const int SweepIntervalFrames = 30;
     private const float ReserveFraction = 0.10f; // always leave this much of each Kandra pool to the rest of the world
+    // NPC copies (NPC Editor) are a luxury: they must never compete with the hero or starve the world, so they need a much
+    // larger free margin in every pool (bind poses: 2500 entries, blend-shape deltas: ~2.75M shared by the whole world).
+    public const float NpcReserveFraction = 0.30f;
 
     /// <summary>Fired when a deferred isolation finishes (never for one that completed inside the Ensure call).</summary>
     public static event Action<KandraRenderer> IsolationCompleted;
@@ -133,8 +141,134 @@ public static class MeshIsolation
         return ready;
     }
 
+    /// <summary>
+    /// Isolates the renderers of <paramref name="ctx"/> that need private copies: every renderer for the hero / creator /
+    /// previews, only the groups in <see cref="TargetContext.Isolation"/> for an NPC (with a larger pool reserve).
+    /// Returns true when none of them is still <see cref="State.Pending"/>.
+    /// </summary>
+    public static bool EnsureIsolated(TargetContext ctx)
+    {
+        if (ctx == null) return true;
+        if (!ctx.IsNpc) return EnsureIsolated(ctx.Renderers);
+        var list = ctx.GetRenderersToIsolate();
+        bool ready = true;
+        for (int i = 0; i < list.Count; i++)
+        {
+            if (EnsureIsolated(list[i], NpcReserveFraction) == State.Pending)
+                ready = false;
+        }
+        return ready;
+    }
+
+    /// <summary>True when the renderer currently shows a private copy made by this class.</summary>
+    public static bool IsIsolated(KandraRenderer renderer)
+    {
+        if (renderer == null) return false;
+        var mesh = renderer.rendererData.mesh;
+        return mesh != null && SourceByClone.ContainsKey(mesh.GetInstanceID());
+    }
+
+    /// <summary>
+    /// Gives a renderer its original shared mesh back (NPC reset / an NPC no longer needs a copy for that renderer).
+    /// Returns true when the renderer shows the shared mesh (now or already); false while Kandra still has to release it
+    /// (the swap then finishes in <see cref="Tick"/>). The private copy becomes an orphan and is destroyed once unused.
+    /// </summary>
+    public static bool Release(KandraRenderer renderer)
+    {
+        if (renderer == null) return true;
+        try
+        {
+            int rid = renderer.GetInstanceID();
+            if (!ByRenderer.TryGetValue(rid, out var e))
+                return !IsIsolated(renderer);
+            if (e.Pending)
+            {
+                if (!e.Reverting)
+                {
+                    // An isolation is still in flight: let it finish first, the next call reverts it
+                    Advance(e);
+                    if (e.Pending) return false;
+                    if (!ByRenderer.TryGetValue(rid, out e)) return !IsIsolated(renderer);
+                }
+                else
+                {
+                    Advance(e);
+                    return !e.Pending;
+                }
+            }
+            if (e.CloneId == 0 || renderer.Destroyed)
+            {
+                ByRenderer.Remove(rid);
+                return true;
+            }
+            var cur = renderer.rendererData.mesh;
+            if (cur == null || cur.GetInstanceID() != e.CloneId)
+            {
+                Retire(e); // shows something else already
+                return true;
+            }
+            if (e.Source == null)
+                return false; // the shared asset is gone (should not happen): keep the copy
+
+            var mgr = KandraRendererManager.Instance;
+            if (mgr == null) return false;
+            uint id = renderer.RenderingId;
+            if (KandraRendererManager.IsInvalidId(id))
+            {
+                SwapBack(e);
+                return true;
+            }
+            if (KandraRendererManager.IsWaitingId(id))
+            {
+                SwapBackWhileQueued(e, mgr);
+                return true;
+            }
+            e.Reverting = true;
+            e.Pending = true;
+            e.PendingSinceFrame = Time.frameCount;
+            PendingList.Add(e);
+            BeginDeferredUnregister(e);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[MeshIsolation] Release failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static void SwapBack(Entry e)
+    {
+        var r = e.Renderer;
+        if (r.rendererData.originalMesh.IsValid)
+            r.ReleaseOriginalMesh();
+        SetRendererMesh(r, e.Source);
+        Retire(e);
+        Plugin.Log.LogInfo($"[MeshIsolation] '{e.MeshName}' on '{r.name}' is back on the shared mesh ({LiveCloneCount} live copies).");
+    }
+
+    private static void SwapBackWhileQueued(Entry e, KandraRendererManager mgr)
+    {
+        var r = e.Renderer;
+        if (r.isActiveAndEnabled)
+        {
+            r.enabled = false;
+            SwapBack(e);
+            if (r != null && !r.Destroyed)
+                r.enabled = true;
+            return;
+        }
+        var rig = r.rendererData.rig;
+        if (rig != null) rig.UnregisterActiveRenderer(r);
+        mgr.Unregister(r);
+        SwapBack(e);
+    }
+
     /// <summary>Starts (or advances) isolation of one renderer and returns where it stands.</summary>
-    public static State EnsureIsolated(KandraRenderer renderer)
+    public static State EnsureIsolated(KandraRenderer renderer) => EnsureIsolated(renderer, ReserveFraction);
+
+    /// <summary>Starts (or advances) isolation of one renderer, refusing when a Kandra pool would drop below <paramref name="reserveFraction"/> free.</summary>
+    public static State EnsureIsolated(KandraRenderer renderer, float reserveFraction)
     {
         if (renderer == null) return State.None;
         try
@@ -146,7 +280,7 @@ public static class MeshIsolation
 
             if (ByRenderer.TryGetValue(rid, out var e) && e.Pending)
             {
-                // Never abandon an in-flight unregistration: finish it (re-registering the renderer) first
+                // Never abandon an in-flight unregistration (isolation OR release): finish it (re-registering the renderer) first
                 Advance(e);
                 if (e.Pending) return State.Pending;
                 mesh = renderer.rendererData.mesh;
@@ -182,7 +316,7 @@ public static class MeshIsolation
                 ByRenderer.Remove(rid); // Kandra not up yet: try again later
                 return State.Pending;
             }
-            if (!HasCapacity(mgr, mesh, out string why))
+            if (!HasCapacity(mgr, mesh, reserveFraction, out string why))
             {
                 e.Refused = true;
                 if (_refusedLogged.Add(e.MeshName))
@@ -284,10 +418,12 @@ public static class MeshIsolation
         var r = e.Renderer;
         if (r == null || r.Destroyed)
         {
-            // Destroyed before we could swap: no clone was made, Kandra cleans the renderer up itself.
+            // Destroyed before we could swap: no clone was made (or, while reverting, the copy is simply no longer used).
             e.DisabledByUs = false;
             e.Pending = false;
+            e.Reverting = false;
             ByRenderer.Remove(e.RendererId);
+            if (e.CloneId != 0) AddOrphan(e);
             return;
         }
 
@@ -297,6 +433,12 @@ public static class MeshIsolation
         var cur = r.rendererData.mesh;
         // Normally true; false only if other code replaced the mesh meanwhile (then we just give the renderer back to Kandra)
         bool templateShown = cur != null && cur.GetInstanceID() == e.TemplateId;
+
+        if (e.Reverting)
+        {
+            AdvanceRevert(e, mgr, id);
+            return;
+        }
 
         if (KandraRendererManager.IsInvalidId(id))
         {
@@ -337,6 +479,47 @@ public static class MeshIsolation
                 e.LoggedSlow = true;
                 Plugin.Log.LogWarning($"[MeshIsolation] Timed out waiting for Kandra to release '{e.MeshName}' on '{r.name}'; leaving it shared.");
             }
+            return;
+        }
+        if (r.isActiveAndEnabled)
+            BeginDeferredUnregister(e);
+    }
+
+    /// <summary>Second half of <see cref="Release"/>: swap back to the shared mesh once Kandra released the clone.</summary>
+    private static void AdvanceRevert(Entry e, KandraRendererManager mgr, uint id)
+    {
+        var r = e.Renderer;
+        var cur = r.rendererData.mesh;
+        bool cloneShown = cur != null && cur.GetInstanceID() == e.CloneId;
+        if (!cloneShown)
+        {
+            RestoreEnabledIfNeeded(e);
+            e.Pending = false;
+            e.Reverting = false;
+            Retire(e);
+            return;
+        }
+        if (KandraRendererManager.IsInvalidId(id))
+        {
+            e.Pending = false;
+            e.Reverting = false;
+            SwapBack(e);
+            RestoreEnabledIfNeeded(e);
+            return;
+        }
+        if (KandraRendererManager.IsWaitingId(id))
+        {
+            e.DisabledByUs = false;
+            e.Pending = false;
+            e.Reverting = false;
+            SwapBackWhileQueued(e, mgr);
+            return;
+        }
+        if (Time.frameCount - e.PendingSinceFrame > 300)
+        {
+            RestoreEnabledIfNeeded(e);
+            e.Pending = false;
+            e.Reverting = false; // keep the copy: harmless, it is released when the renderer goes away
             return;
         }
         if (r.isActiveAndEnabled)
@@ -463,7 +646,7 @@ public static class MeshIsolation
     /// free space AND contiguous fit) rather than LastBinStart, which falsely fails under fragmentation and wraps when
     /// the trailing region is consumed.
     /// </summary>
-    private static bool HasCapacity(KandraRendererManager mgr, KandraMesh mesh, out string why)
+    private static bool HasCapacity(KandraRendererManager mgr, KandraMesh mesh, float reserveFraction, out string why)
     {
         why = null;
         uint verts = mesh.vertexCount;
@@ -484,22 +667,22 @@ public static class MeshIsolation
         var dBk = new BlendshapesManager.EditorAccess(mgr.BlendshapesManager).BlendshapesMemory;
 #endif
 
-        if (!PoolHasSpace(vBk, verts, 1, out long vFree, out long vCap))
+        if (!PoolHasSpace(vBk, verts, 1, reserveFraction, out long vFree, out long vCap))
         {
             why = $"vertex pool {vFree}/{vCap} free, needs {verts}";
             return false;
         }
-        if (!PoolHasSpace(bBk, binds, 1, out long bFree, out long bCap))
+        if (!PoolHasSpace(bBk, binds, 1, reserveFraction, out long bFree, out long bCap))
         {
             why = $"bind-pose pool {bFree}/{bCap} free, needs {binds}";
             return false;
         }
-        if (indices > 0 && !PoolHasSpace(iBk, indices, 1, out long iFree, out long iCap))
+        if (indices > 0 && !PoolHasSpace(iBk, indices, 1, reserveFraction, out long iFree, out long iCap))
         {
             why = $"index pool {iFree}/{iCap} free, needs {indices}";
             return false;
         }
-        if (bsCount > 0 && verts > 0 && !PoolHasSpace(dBk, verts, bsCount, out long dFree, out long dCap))
+        if (bsCount > 0 && verts > 0 && !PoolHasSpace(dBk, verts, bsCount, reserveFraction, out long dFree, out long dCap))
         {
             why = $"blend-shape pool {dFree}/{dCap} free, needs {(long)verts * bsCount} ({bsCount}x{verts})";
             return false;
@@ -507,7 +690,7 @@ public static class MeshIsolation
         return true;
     }
 
-    private static unsafe bool PoolHasSpace(MemoryBookkeeper bk, uint chunkSize, int chunkCount, out long totalFree, out long cap)
+    private static unsafe bool PoolHasSpace(MemoryBookkeeper bk, uint chunkSize, int chunkCount, float reserveFraction, out long totalFree, out long cap)
     {
         cap = bk.Capacity;
         var span = new MemoryBookkeeper.EditorAccess(bk).FreeMemoryRegions;
@@ -526,7 +709,7 @@ public static class MeshIsolation
             }
         }
         long totalNeeded = (long)chunkSize * chunkCount;
-        long reserve = (long)(cap * ReserveFraction);
+        long reserve = (long)(cap * reserveFraction);
         return (chunkSize == 0 || fitChunks >= chunkCount) && totalFree - totalNeeded >= reserve;
     }
 

@@ -12,9 +12,17 @@ public sealed class PresetSummary
     public string Name;
     public string FilePath;
     public DateTime LastModified;
+    /// <summary>What the file carries (legacy files without a Scope field are Full).</summary>
+    public PresetScope Scope = PresetScope.Full;
     public int MorphCount;
     public int SculptVertCount;
     public int OverlayCount;
+    /// <summary>Face-half content: head blendshapes + face sliders, head sculpt verts.</summary>
+    public int FaceMorphCount;
+    public int HeadSculptVertCount;
+    /// <summary>Body-half content: body blendshapes + muscle morphs, body sculpt verts.</summary>
+    public int BodyMorphCount;
+    public int BodySculptVertCount;
 }
 
 /// <summary>
@@ -77,12 +85,28 @@ public sealed class PresetManager
                 var data = JsonConvert.DeserializeObject<RaceMenuState>(File.ReadAllText(file), JsonSettings);
                 if (data != null)
                 {
+                    summary.Scope = Enum.IsDefined(typeof(PresetScope), data.Scope) ? data.Scope : PresetScope.Full;
                     summary.MorphCount = (data.Morphs?.Count ?? 0) + (data.FaceMorphs?.Count ?? 0) + (data.MuscleMorphs?.Count ?? 0);
                     summary.OverlayCount = (data.FaceOverlays?.Count ?? 0) + (data.BodyOverlays?.Count ?? 0);
+                    summary.FaceMorphCount = data.FaceMorphs?.Count ?? 0;
+                    summary.BodyMorphCount = data.MuscleMorphs?.Count ?? 0;
+                    if (data.Morphs != null)
+                    {
+                        foreach (var key in data.Morphs.Keys)
+                        {
+                            if (RaceMenuState.IsBodyMorphKey(key)) summary.BodyMorphCount++;
+                            else summary.FaceMorphCount++;
+                        }
+                    }
                     if (data.Sculpts != null)
                     {
-                        foreach (var s in data.Sculpts.Values)
-                            if (s != null) summary.SculptVertCount += s.VertexDeltas?.Count ?? 0;
+                        foreach (var kv in data.Sculpts)
+                        {
+                            int verts = kv.Value?.VertexDeltas?.Count ?? 0;
+                            summary.SculptVertCount += verts;
+                            if (RaceMenuState.IsHeadSculptKey(kv.Key)) summary.HeadSculptVertCount += verts;
+                            else summary.BodySculptVertCount += verts;
+                        }
                     }
                 }
                 _summaryCache[file] = (mtimeUtc, len, summary);
@@ -111,19 +135,31 @@ public sealed class PresetManager
             .ToList();
     }
 
-    public bool SavePreset(string rawName, RaceMenuState state, out string savedPath)
+    public bool SavePreset(string rawName, RaceMenuState state, out string savedPath) =>
+        SavePreset(rawName, state, PresetScope.Full, out savedPath);
+
+    /// <summary>
+    /// Saves <paramref name="state"/> as a <paramref name="scope"/> preset (.rmpreset.json in Presets/). Face / Body presets
+    /// serialize ONLY the extracted half (RaceMenuState.ExtractScope), so a Face preset never carries body sculpts and a
+    /// Body preset never carries head sculpts. The live <paramref name="state"/> itself is never modified.
+    /// </summary>
+    public bool SavePreset(string rawName, RaceMenuState state, PresetScope scope, out string savedPath)
     {
         savedPath = null;
+        if (state == null) return false;
         string safe = SanitizeName(rawName);
         if (string.IsNullOrEmpty(safe)) safe = "Preset_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
 
-        state.PresetName = safe;
-        state.CreatedUtc = DateTime.UtcNow.ToString("O");
+        var toWrite = state.ExtractScope(scope);
+        toWrite.Scope = scope;
+        toWrite.PresetName = safe;
+        toWrite.CreatedUtc = DateTime.UtcNow.ToString("O");
+        toWrite.CoSaveHeroId = null; // a preset is portable: never tie it to the saving hero's co-save identity
 
         savedPath = Path.Combine(PresetsDir, safe + ".rmpreset.json");
         try
         {
-            string json = JsonConvert.SerializeObject(state, JsonSettings);
+            string json = JsonConvert.SerializeObject(toWrite, JsonSettings);
             string tmp = savedPath + ".tmp";
             File.WriteAllText(tmp, json);
             if (File.Exists(savedPath))
@@ -136,7 +172,7 @@ public sealed class PresetManager
                 File.Move(tmp, savedPath);
             }
             _summaryCache.Remove(savedPath);
-            Plugin.Log.LogInfo($"[Presets] Saved preset '{safe}' to {savedPath}");
+            Plugin.Log.LogInfo($"[Presets] Saved {scope} preset '{safe}' to {savedPath}");
             return true;
         }
         catch (Exception ex)

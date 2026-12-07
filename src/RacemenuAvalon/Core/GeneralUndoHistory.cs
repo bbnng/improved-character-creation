@@ -174,6 +174,8 @@ public sealed class GeneralUndoHistory
 
             // Preserve live Sculpt deltas — general undo/redo is completely unrelated to sculpt mode
             CopyNonSculptInto(targetSnap, Plugin.ActiveState);
+            // Creator tattoo index follows the restored active slot BEFORE the composite is re-applied
+            TattooSlots.SyncCreatorIndices(ctx, Plugin.ActiveState);
 
             if (vanillaChanged || assetsChanged)
             {
@@ -229,7 +231,7 @@ public sealed class GeneralUndoHistory
             owner.RefreshActiveVanillaTabIfOpen();
     }
 
-    internal static void RevertDisabledColors(TargetContext ctx, ColorProfile prevColors, ColorProfile curColors)
+    public static void RevertDisabledColors(TargetContext ctx, ColorProfile prevColors, ColorProfile curColors)
     {
         if (ctx == null || prevColors == null || curColors == null) return;
         if (prevColors.SkinColorEnabled && !curColors.SkinColorEnabled)
@@ -272,16 +274,7 @@ public sealed class GeneralUndoHistory
 
     private static void RestoreVanillaHairOrBeard(TargetContext ctx, bool isBeard)
     {
-        var cc = ctx?.ActiveCreator;
-        var tpl = TargetContext.GetTemplate();
-        if (cc == null || tpl == null || ctx.Features == null) return;
-        int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
-        if (idx >= 0 && idx < tpl.HairColorsCount)
-        {
-            var cfg = RuntimeCompat.HairColorAt(tpl, idx).config;
-            if (isBeard) ctx.Features.ChangeBeardColor(cfg);
-            else ctx.Features.ChangeHairColor(cfg);
-        }
+        Plugin.Colors?.RevertHairOrBeardColor(ctx, isBeard);
     }
 
     private static RaceMenuState CloneNonSculpt(RaceMenuState src, CharacterCreator cc)
@@ -401,9 +394,9 @@ public sealed class GeneralUndoHistory
                a.HairColor == b.HairColor &&
                a.Beard == b.Beard &&
                a.BeardColor == b.BeardColor &&
-               a.FaceTattoo == b.FaceTattoo &&
+               // Face / body tattoo indices only mirror the active tattoo slot (TattooSlots.SyncCreatorIndex): the slots
+               // themselves are undone through FaceOverlays / BodyOverlays, so these never force a vanilla reload.
                a.FaceTattooColor == b.FaceTattooColor &&
-               a.BodyTattoo == b.BodyTattoo &&
                a.BodyTattooColor == b.BodyTattooColor;
     }
 
@@ -450,9 +443,8 @@ public sealed class GeneralUndoHistory
                 h = h * 31 + cc.GetHairColorIndex();
                 h = h * 31 + cc.GetBeardIndex();
                 h = h * 31 + cc.GetBeardColorIndex();
-                h = h * 31 + cc.GetFaceTattooIndex();
+                // (face / body tattoo indices follow the active tattoo slot - switching slots is not an edit)
                 h = h * 31 + cc.GetFaceTattooColorIndex();
-                h = h * 31 + cc.GetBodyTattooIndex();
                 h = h * 31 + cc.GetBodyTattooColorIndex();
             }
 
@@ -598,6 +590,7 @@ public sealed class GeneralUndoHistory
             {
                 var l = layers[i];
                 if (l == null) continue;
+                h = h * 31 + l.SlotIndex;
                 h = h * 31 + (l.Enabled ? 1 : 0);
                 h = h * 31 + HashStr(l.AssetId);
                 h = h * 31 + HashCol(l.Color);

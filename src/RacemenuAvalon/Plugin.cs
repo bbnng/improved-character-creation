@@ -24,8 +24,8 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "com.racemenu.avalon";
     public const string PluginName = "RaceMenu Avalon";
-    public const string PluginVersion = "0.8.3";
-    public const string DisplayVersion = "b0.8.3";
+    public const string PluginVersion = "0.8.4";
+    public const string DisplayVersion = "b0.8.4";
 
     public static Plugin Instance { get; private set; }
 #if IL2CPP
@@ -42,21 +42,51 @@ public sealed class Plugin : BaseUnityPlugin
     public static ConfigEntry<bool> AllowCrossGenderDefault { get; private set; }
     public static ConfigEntry<bool> LockNeckSeamDefault { get; private set; }
 
-    // Core runtime systems
-    public static RaceMenuState ActiveState { get; set; } = new RaceMenuState();
-    public static TargetContext Target { get; private set; } = new TargetContext();
-    public static MorphEngine Morphs { get; private set; }
-    public static ColorOverrideEngine Colors { get; private set; }
-    public static BoneTransformEngine Bones { get; private set; }
-    public static BodyMorphEngine BodyMorphs { get; private set; }
-    public static FaceMorphEngine FaceMorphs { get; private set; }
-    public static SculptEngine Sculpt { get; private set; }
-    public static OverlayEngine Overlays { get; private set; }
+    // ---- Per-character runtime systems ----
+    // The hero (in-world body + Character Creator + Inventory / Character Sheet previews) is HeroSession. Customized NPCs
+    // own their own CharacterSession (state + engine instances). Everything below resolves to the CURRENT character
+    // (see CharacterScope): the hero unless the NPC Editor is open or an NPC is being re-applied in a scoped block.
+    public static CharacterSession HeroSession { get; } = new CharacterSession(CharacterSession.HeroKey, isHero: true, new RaceMenuState());
+    public static CharacterSession Session => CharacterScope.Current;
+
+    /// <summary>The current character's RaceMenu profile (hero unless an NPC is in scope). Assigning replaces it for that character.</summary>
+    public static RaceMenuState ActiveState
+    {
+        get => CharacterScope.Current.State;
+        set => CharacterScope.Current.State = value;
+    }
+
+    /// <summary>The hero's profile, regardless of which character is in scope (co-saves, hero hooks).</summary>
+    public static RaceMenuState HeroState
+    {
+        get => HeroSession.State;
+        set => HeroSession.State = value;
+    }
+
+    public static TargetContext Target => CharacterScope.Current.Target;
+    public static MorphEngine Morphs => CharacterScope.Current.Morphs;
+    public static ColorOverrideEngine Colors => CharacterScope.Current.Colors;
+    public static BoneTransformEngine Bones => CharacterScope.Current.Bones;
+    public static BodyMorphEngine BodyMorphs => CharacterScope.Current.BodyMorphs;
+    public static FaceMorphEngine FaceMorphs => CharacterScope.Current.FaceMorphs;
+    public static SculptEngine Sculpt => CharacterScope.Current.Sculpt;
+    public static OverlayEngine Overlays => CharacterScope.Current.Overlays;
+
+    // ---- Shared systems ----
     public static CustomAssetRegistry Assets { get; private set; }
     public static PresetManager Presets { get; private set; }
     public static CoSaveManager CoSave { get; private set; }
     public static HeroApplier Applier { get; private set; }
     public static NativeRaceMenuHost NativeUI { get; private set; }
+
+    /// <summary>Optional companion add-on (<c>RacemenuAvalon.NpcEditor</c>), null when not installed.</summary>
+    public static INpcAddon NpcAddon { get; private set; }
+
+    /// <summary>Registers the companion NPC Editor add-on with RaceMenu Avalon's core pipeline.</summary>
+    public static void RegisterNpcAddon(INpcAddon addon)
+    {
+        NpcAddon = addon;
+    }
 
     private Harmony _harmony;
 
@@ -85,18 +115,27 @@ public sealed class Plugin : BaseUnityPlugin
         BindConfig();
         EnsureDirectories();
 
-        Morphs = new MorphEngine();
-        Colors = new ColorOverrideEngine();
-        Bones = new BoneTransformEngine();
-        BodyMorphs = new BodyMorphEngine();
-        FaceMorphs = new FaceMorphEngine();
-        Sculpt = new SculptEngine();
-        Overlays = new OverlayEngine();
+        HeroSession.DisplayName = "Hero";
+        HeroSession.Morphs = new MorphEngine();
+        HeroSession.Colors = new ColorOverrideEngine();
+        HeroSession.Bones = new BoneTransformEngine();
+        HeroSession.BodyMorphs = new BodyMorphEngine();
+        HeroSession.FaceMorphs = new FaceMorphEngine();
+        HeroSession.Sculpt = new SculptEngine();
+        HeroSession.Overlays = new OverlayEngine();
+        // Replacing a character's profile object (save load, preset load, new game) drops only THAT character's cached
+        // GPU vertices; the engines re-upload whatever the new profile needs.
+        HeroSession.StateReplaced += s => KandraGpu.ForgetOwner(s.Key);
         Assets = new CustomAssetRegistry(PluginDir);
         Presets = new PresetManager(Path.Combine(PluginDir, "Presets"), Path.Combine(PluginDir, "Sculpts"));
         CoSave = new CoSaveManager(Path.Combine(PluginDir, "CoSaves"));
         Applier = new HeroApplier();
-        MeshIsolation.IsolationCompleted += Applier.OnRendererIsolated;
+        MeshIsolation.IsolationCompleted += r =>
+        {
+            if (NpcAddon != null && NpcAddon.OnRendererIsolated(r)) return; // a customized NPC's renderer
+            using (CharacterScope.Hero())
+                Applier.OnRendererIsolated(r);
+        };
         NativeUI = new NativeRaceMenuHost();
 
         Assets.ScanDiskAssets();
@@ -115,6 +154,7 @@ public sealed class Plugin : BaseUnityPlugin
 #if IL2CPP
     public override bool Unload()
     {
+        NpcAddon?.ForceClose();
         NativeUI?.Detach();
         _harmony?.UnpatchSelf();
         return true;
@@ -122,6 +162,7 @@ public sealed class Plugin : BaseUnityPlugin
 #else
     private void OnDestroy()
     {
+        NpcAddon?.ForceClose();
         NativeUI?.Detach();
         _harmony?.UnpatchSelf();
     }
@@ -187,20 +228,39 @@ public sealed class RaceMenuHostBehaviour : MonoBehaviour
         SafeStep("MeshIsolation", MeshIsolation.Tick);
         SafeStep("Hotkey", () =>
         {
-            if (Input.GetKeyDown(Plugin.ToggleHotkey.Value))
-                Plugin.NativeUI.ToggleShowRaceMenu();
+            if (Input.GetKeyDown(Plugin.ToggleHotkey.Value) && Plugin.NpcAddon?.ActiveCreatorSession == null)
+            {
+                using (CharacterScope.Hero())
+                    Plugin.NativeUI.ToggleShowRaceMenu();
+            }
         });
+        // The UI, the sculpt brush and its HUD work on the current character (Hero, or the NPC open in CharacterCreator)
+        SafeStep("NpcAddon", () => Plugin.NpcAddon?.Tick());
         SafeStep("NativeUI", Plugin.NativeUI.Update);
         SafeStep("Sculpt", Plugin.Sculpt.Update);
         SafeStep("SculptHud", Plugin.NativeUI.UpdateSculptModeHud);
-        SafeStep("Applier", Plugin.Applier.UpdateDeferredReapply);
+        SafeStep("Applier", () =>
+        {
+            using (CharacterScope.Hero())
+                Plugin.Applier.UpdateDeferredReapply();
+        });
         SafeStep("KandraGpu", KandraGpu.Tick);
     }
 
     private void LateUpdate()
     {
-        // Bone transforms now run directly inside RigManager.CollectBoneMatrices / UnlockBuffer prefixes
-        // so they execute at the exact PreLateUpdate Kandra stage and never drift or desync SculptEngine!
+        // Bone transforms run directly inside RigManager.CollectBoneMatrices / UnlockBuffer prefixes (exact Kandra stage).
+    }
+
+    private void OnDestroy()
+    {
+        // Hand any weapon socket we shifted back to the game in its vanilla place.
+        try
+        {
+            using (CharacterScope.Hero())
+                Plugin.Bones?.ReleaseHeldItemAnchors();
+        }
+        catch { }
     }
 
     private void OnApplicationFocus(bool hasFocus)

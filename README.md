@@ -43,7 +43,7 @@ Full-featured character creation and customization overhaul for **Tainted Grail:
    - See [MODDER_GUIDE.md](MODDER_GUIDE.md) and `Tools/RaceMenuPackCreator.cmd` for creating zero-scripting asset packs.
 
 8. **Presets & Automatic Co-Save Persistence**
-   - Save, load, share, and delete full character presets in `BepInEx/plugins/RacemenuAvalon/Presets/*.rmpreset.json` (includes morphs, colors, proportions, overlays, custom assets, and sculpt vertex deltas).
+   - Save, load, share, and delete separate **Face** and **Body** presets in `BepInEx/plugins/RacemenuAvalon/Presets/*.rmpreset.json` (morphs, colors, proportions, overlays, custom assets, and sculpt vertex deltas). Older full-character presets still load.
    - Automatically saves & restores per save-slot in `CoSaves/` across loads, scene transitions, and equipment reloads.
 
 ## Installation

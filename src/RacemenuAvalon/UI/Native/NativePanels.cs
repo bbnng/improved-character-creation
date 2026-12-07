@@ -20,14 +20,13 @@ namespace RacemenuAvalon.UI.Native;
 /// - Always reads Plugin.ActiveState live inside closures (never captures a stale state object).
 /// - Face/Body morph sliders use MorphEngine.GetDefaultWeight() as default tick & Reset target.
 /// - Popover Revert restores vanilla cleanly when override started disabled.
-/// - Q6/Q7/Q8: Two-click Delete confirmation for presets, decrements _expandedOverlayIdx on earlier delete, hides Beard options on female heroes unless Cross-Gender is enabled.
+/// - Q6/Q8: Two-click Delete confirmation for presets, hides Beard options on female heroes unless Cross-Gender is enabled.
+/// - Tattoos tab: Face / Body Tattoo Layers (10 slots per zone, see TattooSlots) replace the vanilla tattoo colour grids.
 /// </summary>
 public sealed class NativePanels
 {
     private int _faceTabIndex; // 0..6 = FaceSliderCategory, 7 = Vanilla Blends
     private bool _extendedRange;
-    private bool _overlayIsFace = true;
-    private int _expandedOverlayIdx = -1;
     private string _boneSearch = "";
     private string _expandedBoneKey = "";
     private bool _mirrorIndividualBones = true;
@@ -40,6 +39,10 @@ public sealed class NativePanels
     // Q6: Two-click delete confirmation for presets
     private string _armedDeletePresetPath;
     private float _armedDeleteExpiresAt;
+
+    // Scoped presets: new presets are strictly Face or Body (legacy Full presets remain loadable as Full / Face / Body).
+    private PresetScope _presetSaveScope = PresetScope.Face;
+    private PresetScope? _presetListFilter;
 
     private bool IsExpanded(string key) => _expanded.TryGetValue(key, out bool v) && v;
     private void SetExpanded(string key, bool v) => _expanded[key] = v;
@@ -1396,16 +1399,7 @@ public sealed class NativePanels
 
     private static void RestoreVanillaHairOrBeardColor(TargetContext ctx, bool isBeard)
     {
-        var cc = ctx?.ActiveCreator;
-        var tpl = TargetContext.GetTemplate();
-        if (cc == null || tpl == null || ctx.Features == null) return;
-        int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
-        if (idx >= 0 && idx < tpl.HairColorsCount)
-        {
-            var cfg = RuntimeCompat.HairColorAt(tpl, idx).config;
-            if (isBeard) ctx.Features.ChangeBeardColor(cfg);
-            else ctx.Features.ChangeHairColor(cfg);
-        }
+        Plugin.Colors?.RevertHairOrBeardColor(ctx, isBeard);
     }
 
     private static Image AddDyeChip(
@@ -1444,57 +1438,73 @@ public sealed class NativePanels
     }
 
     // =========================================================================
-    // TAB 4: TATTOOS / MARKINGS EXTENSION (replaces vanilla Tattoo Colors in-place + Layers)
+    // TAB 4: TATTOOS - "Face / Body Tattoo Layers" (replace the vanilla Tattoo Color grids in place)
+    //   Colour & glow chip (active slot) -> 10 numbered slots -> Horizontal -> Vertical
+    //   (+ a collapsed "Transform & Opacity" disclosure). Vanilla tiles, the None tile and the custom tattoo / overlay
+    //   tiles all write the ACTIVE slot only; right-click a slot to empty it.
     // =========================================================================
-    public void BuildInlineTattooColorControl(RectTransform host, bool isFace, TargetContext ctx, NativeRaceMenuHost owner, VCharacterCreatorTab tabView)
-    {
-        string label = isFace ? "Face Tattoo" : "Body Tattoo";
-        var marker = isFace ? (RendererMarkerMaterialType.Face | RendererMarkerMaterialType.Head) : RendererMarkerMaterialType.Body;
-        TattooColorOverride GetTc() => isFace ? Plugin.ActiveState.Colors.FaceTattooColor : Plugin.ActiveState.Colors.BodyTattooColor;
-        var tc0 = GetTc();
-        SerializableColor displayCol = Plugin.Colors.GetDisplayTattooColor(ctx, Plugin.ActiveState.Colors, isFace);
+    private const float TattooSlotCellSize = 44f;
+    private readonly List<(RectTransform rt, bool isFace, int slot)> _tattooSlotCells = new List<(RectTransform, bool, int)>();
 
-        NativeUIStyle.CreateSectionHeader(host, $"{label} Color");
-        var colorRow = NativeUIStyle.CreateFixedRow(host, 30f, 8f);
-        string hex = displayCol.ToHex();
-        var chipBtn = NativeUIStyle.CreateColorChip(colorRow.transform, hex, displayCol, tc0.Enabled, (anchor, sw) =>
+    public void BuildInlineTattooLayersControl(RectTransform host, bool isFace, TargetContext ctx, NativeRaceMenuHost owner, VCharacterCreatorTab tabView)
+    {
+        string zone = isFace ? "Face" : "Body";
+        var state = Plugin.ActiveState;
+        _tattooSlotCells.RemoveAll(c => c.rt == null || c.isFace == isFace);
+
+        // A tattoo the character already wears (preset, randomize, old save, an NPC's own) shows up as slot 1
+        if (TattooSlots.EnsureSeeded(ctx, state, isFace))
         {
-            if (!Plugin.Colors.HasActiveTattoo(ctx, marker))
+            TattooSlots.SetActive(isFace, 0);
+            TattooSlots.SyncCreatorIndex(ctx, state, isFace);
+            Plugin.Overlays.ApplyZone(ctx, TattooSlots.Zone(state, isFace), isFace);
+        }
+
+        OverlayLayer Cur() => TattooSlots.Get(Plugin.ActiveState, isFace, TattooSlots.GetActive(isFace));
+        void Edit(Action<OverlayLayer> change)
+        {
+            var l = Cur();
+            if (!TattooSlots.IsOccupied(l)) return;
+            change(l);
+            Plugin.Overlays.ApplyZone(ctx, TattooSlots.Zone(Plugin.ActiveState, isFace), isFace);
+        }
+
+        int active = TattooSlots.GetActive(isFace);
+        var layer = Cur();
+        bool has = TattooSlots.IsOccupied(layer);
+
+        NativeUIStyle.CreateSectionHeader(host, $"{zone} Tattoo Layers");
+
+        // 1. Colour & glow of the active slot
+        string ChipLabel(OverlayLayer l, int slot) => TattooSlots.IsOccupied(l)
+            ? $"{l.Color.ToHex()}   Layer {slot + 1}: {TattooSlots.Describe(l.AssetId)}"
+            : $"Layer {slot + 1}: empty - pick a tattoo above";
+        SerializableColor shown = has ? layer.Color : (SerializableColor)TattooSlots.DefaultInk(ctx, isFace);
+        var colorRow = NativeUIStyle.CreateFixedRow(host, 30f, 8f);
+        var chipBtn = NativeUIStyle.CreateColorChip(colorRow.transform, ChipLabel(layer, active), shown, false, (anchor, sw) =>
+        {
+            int slot = TattooSlots.GetActive(isFace);
+            var l = Cur();
+            if (!TattooSlots.IsOccupied(l))
             {
-                owner.ShowToast($"Select a {label} first before changing its color");
+                owner.ShowToast($"Pick a tattoo for {zone.ToLowerInvariant()} layer {slot + 1} first");
                 return;
             }
-            var cur = GetTc();
-            SerializableColor liveCol = Plugin.Colors.GetDisplayTattooColor(ctx, Plugin.ActiveState.Colors, isFace);
             var lblTxt = anchor.Find("Lbl")?.GetComponent<TextMeshProUGUI>();
-            owner.ColorPopover.Open($"{label} Color", anchor, owner.LeftColumnAnchor, liveCol, cur.Enabled, (col, glow) =>
+            owner.ColorPopover.Open($"{zone} Layer {slot + 1} Color", anchor, owner.LeftColumnAnchor, l.Color, false, (col, glow) =>
             {
-                var tc = GetTc();
-                tc.ColorC = col;
-                tc.EmissiveC = glow;
-                if (Plugin.Colors.ApplyTattooColors(ctx, marker, tc))
-                {
-                    tc.Enabled = true;
-                    sw.color = new Color(col.r, col.g, col.b, 1f);
-                    if (lblTxt != null) lblTxt.text = col.ToHex();
-                }
-                else
-                {
-                    owner.ShowToast($"Select a {label} first");
-                }
+                col.a = 1f;
+                Edit(cl => { cl.Color = col; cl.Emissive = glow; });
+                sw.color = new Color(col.r, col.g, col.b, 1f);
+                if (lblTxt != null) lblTxt.text = ChipLabel(Cur(), slot);
+                SetSlotCellInk(isFace, slot, col);
             },
             onRevert: () =>
             {
-                GetTc().Enabled = false;
-                string activeTatId = isFace ? Plugin.ActiveState.Assets.FaceTattooAssetId : Plugin.ActiveState.Assets.BodyTattooAssetId;
-                var customTat = CustomAssetRegistry.IsCustomId(activeTatId) ? Plugin.Assets.FindById(activeTatId) : null;
-                if (customTat != null)
-                    Plugin.Assets.ApplyAssetAsync(ctx, Plugin.ActiveState, customTat).Forget();
-                else if (isFace) ctx.Features?.FaceTattoo?.Spawn();
-                else ctx.Features?.BodyTattoo?.Spawn();
+                Edit(cl => { cl.Color = TattooSlots.DefaultInk(ctx, isFace); cl.Emissive = 0f; });
                 owner.RefreshVanillaExtension(tabView);
             },
-            extraLabel: "Glow", extraMin: 0f, extraMax: 5f, extraInitial: cur.EmissiveC,
+            extraLabel: "Glow", extraMin: 0f, extraMax: 5f, extraInitial: l.Emissive,
             presetSwatches: Plugin.Colors.GetVanillaTattooPresets());
         }, height: 30f);
         if (chipBtn != null)
@@ -1502,127 +1512,150 @@ public sealed class NativePanels
             var lbl = chipBtn.transform.Find("Lbl")?.GetComponent<TextMeshProUGUI>();
             if (lbl != null) lbl.color = NativeUIStyle.TextMuted;
         }
+
+        // 2. Ten numbered slots: selected = bone frame + corner tick, occupied = ink swatch bar
+        var cellsRow = NativeUIStyle.CreateFixedRow(host, TattooSlotCellSize, 4f);
+        cellsRow.childAlignment = TextAnchor.MiddleCenter;
+        for (int s = 0; s < TattooSlots.SlotCount; s++)
+        {
+            int slot = s;
+            var l = TattooSlots.Get(state, isFace, slot);
+            bool occupied = TattooSlots.IsOccupied(l);
+            bool selected = slot == active;
+
+            var cell = NativeUIStyle.CreatePanel("TattooSlot_" + (slot + 1), cellsRow.transform,
+                selected ? NativeUIStyle.RowHover : NativeUIStyle.BandBg,
+                selected ? NativeUIStyle.BorderSelected : NativeUIStyle.BorderHairline);
+            var le = cell.gameObject.AddComponent<LayoutElement>();
+            le.minWidth = 28f;
+            le.preferredWidth = TattooSlotCellSize;
+            le.flexibleWidth = 1f;
+            le.minHeight = TattooSlotCellSize;
+            le.preferredHeight = TattooSlotCellSize;
+            le.flexibleHeight = 0f;
+
+            var btn = cell.gameObject.AddComponent<Button>();
+            NativeUIStyle.ConfigureHoverColors(btn);
+            btn.onClick.AddListener(() =>
+            {
+                if (TattooSlots.GetActive(isFace) == slot) return;
+                TattooSlots.SetActive(isFace, slot);
+                TattooSlots.SyncCreatorIndex(ctx, Plugin.ActiveState, isFace);
+                owner.ColorPopover.Close();
+                owner.RefreshVanillaExtension(tabView);
+            });
+
+            var num = NativeUIStyle.CreateText("Num", cell.transform, (slot + 1).ToString(), 15f,
+                selected ? NativeUIStyle.TextSelected : occupied ? NativeUIStyle.TextPrimary : NativeUIStyle.TextMuted,
+                TextAlignmentOptions.Center);
+            NativeUIStyle.StretchFill(num.rectTransform, 0f, 0f, 2f, occupied ? 9f : 2f);
+
+            if (occupied)
+            {
+                // Ink swatch bar (light track so even near-black ink reads as "filled")
+                var track = NativeUIStyle.CreatePanel("InkTrack", cell.transform,
+                    new Color(NativeUIStyle.TextMuted.r, NativeUIStyle.TextMuted.g, NativeUIStyle.TextMuted.b, 0.6f));
+                track.raycastTarget = false;
+                track.gameObject.AddComponent<LayoutElement>().ignoreLayout = true;
+                track.rectTransform.anchorMin = new Vector2(0f, 0f);
+                track.rectTransform.anchorMax = new Vector2(1f, 0f);
+                track.rectTransform.pivot = new Vector2(0.5f, 0f);
+                track.rectTransform.sizeDelta = new Vector2(-14f, 6f);
+                track.rectTransform.anchoredPosition = new Vector2(0f, 5f);
+                var ink = NativeUIStyle.CreatePanel("Ink", track.transform, new Color(l.Color.r, l.Color.g, l.Color.b, l.Enabled ? 1f : 0.35f));
+                ink.raycastTarget = false;
+                NativeUIStyle.StretchFill(ink.rectTransform, 1f, 1f, 1f, 1f);
+            }
+            if (selected) NativeUIStyle.AddSelectedCorner(cell.rectTransform, 9f);
+            _tattooSlotCells.Add((cell.rectTransform, isFace, slot));
+        }
+
+        // 3. Position of the active slot on the face / body UVs (+ = right / up on the texture)
+        var hs = NativeUIStyle.CreateSliderRow(host, "Horizontal", -0.5f, 0.5f, has ? layer.OffsetX : 0f, 0f, v => Edit(l => l.OffsetX = v));
+        var vs = NativeUIStyle.CreateSliderRow(host, "Vertical", -0.5f, 0.5f, has ? layer.OffsetY : 0f, 0f, v => Edit(l => l.OffsetY = v));
+        hs.interactable = has;
+        vs.interactable = has;
+
+        // 4. Scale / rotation / opacity / blend: tucked away, collapsed by default
+        string key = isFace ? "tattoo_xform_face" : "tattoo_xform_body";
+        var xform = CreateSubContainer(host, "TattooTransform_" + zone);
+        NativeUIStyle.CreateCollapsibleHeader(host, "Transform & Opacity", xform.gameObject, IsExpanded(key), v => SetExpanded(key, v));
+        xform.SetAsLastSibling();
+        var sc = NativeUIStyle.CreateSliderRow(xform, "Scale", 0.1f, 3f, has ? layer.ScaleX : 1f, 1f, v => Edit(l => { l.ScaleX = v; l.ScaleY = v; }));
+        var rot = NativeUIStyle.CreateSliderRow(xform, "Rotation", -180f, 180f, has ? layer.Rotation : 0f, 0f, v => Edit(l => l.Rotation = v), false, "F0");
+        var op = NativeUIStyle.CreateSliderRow(xform, "Opacity", 0f, 1f, has ? layer.Opacity : 1f, 1f, v => Edit(l => l.Opacity = v));
+        sc.interactable = has;
+        rot.interactable = has;
+        op.interactable = has;
+        int blendChildBefore = xform.childCount;
+        NativeUIStyle.CreateCycleRow(xform, "Blend Mode", Enum.GetNames(typeof(OverlayBlendMode)), has ? (int)layer.BlendMode : 0,
+            bi => Edit(l => l.BlendMode = (OverlayBlendMode)bi));
+        if (!has && xform.childCount > blendChildBefore)
+        {
+            foreach (var b in xform.GetChild(blendChildBefore).GetComponentsInChildren<Button>(true))
+                b.interactable = false;
+        }
+    }
+
+    private void SetSlotCellInk(bool isFace, int slot, Color col)
+    {
+        foreach (var c in _tattooSlotCells)
+        {
+            if (c.rt == null || c.isFace != isFace || c.slot != slot) continue;
+            var ink = c.rt.Find("InkTrack/Ink")?.GetComponent<Image>();
+            if (ink != null) ink.color = new Color(col.r, col.g, col.b, 1f);
+        }
+    }
+
+    /// <summary>The tattoo slot cell under <paramref name="screenPos"/> (right-click = empty that slot).</summary>
+    public bool TryGetTattooSlotAt(Vector2 screenPos, Camera cam, out bool isFace, out int slot)
+    {
+        isFace = false;
+        slot = -1;
+        foreach (var c in _tattooSlotCells)
+        {
+            if (c.rt == null || !c.rt.gameObject.activeInHierarchy) continue;
+            var sr = c.rt.GetComponentInParent<ScrollRect>();
+            if (sr != null)
+            {
+                var vp = sr.viewport != null ? sr.viewport : RuntimeCompat.As<RectTransform>(sr.transform);
+                if (vp != null && !RectTransformUtility.RectangleContainsScreenPoint(vp, screenPos, cam)) continue;
+            }
+            if (!RectTransformUtility.RectangleContainsScreenPoint(c.rt, screenPos, cam)) continue;
+            isFace = c.isFace;
+            slot = c.slot;
+            return true;
+        }
+        return false;
     }
 
     public void BuildTattoosExtension(RectTransform host, TargetContext ctx, NativeRaceMenuHost owner, VCharacterCreatorTab tabView)
     {
+        // Custom disk tattoos AND overlays (makeup, scars, paint: Assets/Overlays/Face|Body) share one grid per zone;
+        // a click puts the asset into the active slot. Hidden while no such asset is installed.
+        AppendTattooSlotAssetSection(host, "Custom Face Tattoos", isFace: true, ctx, owner, tabView);
+        AppendTattooSlotAssetSection(host, "Custom Body Tattoos", isFace: false, ctx, owner, tabView);
+    }
+
+    private static void AppendTattooSlotAssetSection(RectTransform host, string title, bool isFace, TargetContext ctx,
+        NativeRaceMenuHost owner, VCharacterCreatorTab tabView)
+    {
         var state = Plugin.ActiveState;
+        var items = GetCustomDiskAssets(isFace ? CustomAssetCategory.FaceTattoo : CustomAssetCategory.BodyTattoo, ctx, state);
+        items.AddRange(GetCustomDiskAssets(isFace ? CustomAssetCategory.FaceOverlay : CustomAssetCategory.BodyOverlay, ctx, state));
+        if (items.Count == 0) return;
 
-        AppendCustomAssetSection(host, "Custom Face Tattoos", CustomAssetCategory.FaceTattoo, state.Assets.FaceTattooAssetId, ctx, owner, tabView);
-        AppendCustomAssetSection(host, "Custom Body Tattoos", CustomAssetCategory.BodyTattoo, state.Assets.BodyTattooAssetId, ctx, owner, tabView);
+        var cur = TattooSlots.Get(state, isFace, TattooSlots.GetActive(isFace));
+        string activeId = TattooSlots.IsOccupied(cur) ? cur.AssetId : null;
 
-        NativeUIStyle.CreateSectionHeader(host, "Layers (Makeup, Scars & Paint)");
-        NativeUIStyle.CreateCycleRow(host, "Layer Zone", new[] { "Face", "Body" }, _overlayIsFace ? 0 : 1, idx =>
+        NativeUIStyle.CreateSectionHeader(host, title);
+        NativeUIStyle.CreateAssetTileGrid(host, items, activeId, entry =>
         {
-            _overlayIsFace = (idx == 0);
-            _expandedOverlayIdx = -1;
+            int slot = TattooSlots.GetActive(isFace);
+            TattooSlots.AssignActive(ctx, Plugin.ActiveState, isFace, entry.Id);
+            owner.ShowToast($"{(isFace ? "Face" : "Body")} layer {slot + 1}: {entry.DisplayName}", 1.4f);
             owner.RefreshVanillaExtension(tabView);
         });
-
-        var layers = _overlayIsFace ? state.FaceOverlays : state.BodyOverlays;
-        var cat = _overlayIsFace ? CustomAssetCategory.FaceOverlay : CustomAssetCategory.BodyOverlay;
-        var textures = Plugin.Assets.GetAssets(cat, ctx.CurrentGender, state.Assets.AllowCrossGender);
-
-        for (int i = 0; i < layers.Count; i++)
-        {
-            int idx = i;
-            var layer = layers[idx];
-            var entry = Plugin.Assets.FindById(layer.AssetId);
-
-            var row = NativeUIStyle.CreateFixedRow(host, 28f, 6f, forceExpandWidth: false);
-
-            NativeUIStyle.CreateIconButton("Eye_" + idx, row.transform,
-                layer.Enabled ? NativeIcons.EyeOpen : NativeIcons.EyeClosed, () =>
-                {
-                    var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                    if (idx < curLayers.Count)
-                    {
-                        curLayers[idx].Enabled = !curLayers[idx].Enabled;
-                        Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace);
-                        owner.RefreshVanillaExtension(tabView);
-                    }
-                }, 22f);
-
-            string title = $"Layer {idx + 1}: {(entry != null ? entry.DisplayName : "(Drop PNG in Assets/Overlays)")}";
-            var selBtn = NativeUIStyle.CreateButton("Lyr_" + idx, row.transform, title, () =>
-            {
-                _expandedOverlayIdx = (_expandedOverlayIdx == idx) ? -1 : idx;
-                owner.RefreshVanillaExtension(tabView);
-            }, 26f, 13f, selected: _expandedOverlayIdx == idx);
-            selBtn.GetComponent<LayoutElement>().flexibleWidth = 1f;
-
-            NativeUIStyle.CreateIconButton("Del_" + idx, row.transform, NativeIcons.CloseX, () =>
-            {
-                var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                if (idx < curLayers.Count)
-                {
-                    curLayers.RemoveAt(idx);
-                    // Q7: Keep expanded layer index aligned when deleting an earlier layer
-                    if (_expandedOverlayIdx == idx) _expandedOverlayIdx = -1;
-                    else if (_expandedOverlayIdx > idx) _expandedOverlayIdx--;
-                    Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace);
-                    owner.RefreshVanillaExtension(tabView);
-                }
-            }, 22f);
-
-            if (_expandedOverlayIdx == idx)
-            {
-                var detail = CreateSubContainer(host, "LayerDetail_" + idx);
-                if (textures.Count > 0)
-                {
-                    NativeUIStyle.CreateAssetTileGrid(detail, textures, layer.AssetId, picked =>
-                    {
-                        var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                        if (idx < curLayers.Count)
-                        {
-                            curLayers[idx].AssetId = picked.Id;
-                            Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace);
-                            owner.RefreshVanillaExtension(tabView);
-                        }
-                    });
-                }
-
-                string[] blendNames = Enum.GetNames(typeof(OverlayBlendMode));
-                NativeUIStyle.CreateCycleRow(detail, "Blend Mode", blendNames, (int)layer.BlendMode, bi =>
-                {
-                    var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                    if (idx < curLayers.Count) { curLayers[idx].BlendMode = (OverlayBlendMode)bi; Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace); }
-                });
-
-                NativeUIStyle.CreateColorChip(detail, "Layer Color & Alpha", layer.Color, true, (anchor, sw) =>
-                {
-                    var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                    if (idx >= curLayers.Count) return;
-                    owner.ColorPopover.Open($"Layer {idx + 1} Tint", anchor, owner.LeftColumnAnchor, curLayers[idx].Color, true, (col, _) =>
-                    {
-                        var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                        if (idx < l.Count) { l[idx].Color = col; sw.color = new Color(col.r, col.g, col.b, 1f); Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); }
-                    }, showAlpha: true, presetSwatches: Plugin.Colors.GetVanillaTattooPresets());
-                });
-
-                NativeUIStyle.CreateSliderRow(detail, "Opacity", 0f, 1f, layer.Opacity, 1f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].Opacity = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } });
-                NativeUIStyle.CreateSliderRow(detail, "Emissive Glow", 0f, 4f, layer.Emissive, 0f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].Emissive = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } }, false, "F2");
-                NativeUIStyle.CreateSliderRow(detail, "Position X", -0.5f, 0.5f, layer.OffsetX, 0f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].OffsetX = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } });
-                NativeUIStyle.CreateSliderRow(detail, "Position Y", -0.5f, 0.5f, layer.OffsetY, 0f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].OffsetY = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } });
-                NativeUIStyle.CreateSliderRow(detail, "Scale", 0.1f, 3f, layer.ScaleX, 1f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].ScaleX = v; l[idx].ScaleY = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } });
-                NativeUIStyle.CreateSliderRow(detail, "Rotation", -180f, 180f, layer.Rotation, 0f, v => { var l = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays; if (idx < l.Count) { l[idx].Rotation = v; Plugin.Overlays.ApplyZone(ctx, l, _overlayIsFace); } }, false, "F0");
-            }
-        }
-
-        if (layers.Count < OverlayEngine.MaxLayersPerZone)
-        {
-            var addRow = NativeUIStyle.CreateFixedRow(host, 28f, 6f);
-            NativeUIStyle.CreateButton("AddLayer", addRow.transform, $"+ Add {(_overlayIsFace ? "Face" : "Body")} Layer ({layers.Count}/{OverlayEngine.MaxLayersPerZone})", () =>
-            {
-                var curLayers = _overlayIsFace ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-                var nl = new OverlayLayer();
-                if (textures.Count > 0) nl.AssetId = textures[0].Id;
-                curLayers.Add(nl);
-                _expandedOverlayIdx = curLayers.Count - 1;
-                Plugin.Overlays.ApplyZone(ctx, curLayers, _overlayIsFace);
-                owner.RefreshVanillaExtension(tabView);
-            }, 26f, 13.5f);
-        }
     }
 
     // =========================================================================
@@ -1755,90 +1788,93 @@ public sealed class NativePanels
     // =========================================================================
     public void BuildPresetsTab(RectTransform host, TargetContext ctx, NativeRaceMenuHost owner)
     {
-        NativeUIStyle.CreateSectionHeader(host, "Save Character Preset");
+        // ---- Save: Face / Body scope selector + name + one-click save (no new Full presets) ----
+        NativeUIStyle.CreateSectionHeader(host, "Save Preset");
+        if (_presetSaveScope == PresetScope.Full)
+            _presetSaveScope = PresetScope.Face;
+
+        var scopeRow = NativeUIStyle.CreateFixedRow(host, 26f, 5f);
+        foreach (var sc in new[] { PresetScope.Face, PresetScope.Body })
+        {
+            var scope = sc;
+            NativeUIStyle.CreateButton("SaveScope_" + scope, scopeRow.transform, ScopeLabel(scope), () =>
+            {
+                if (_presetSaveScope == scope) return;
+                _presetSaveScope = scope;
+                owner.RebuildCustomTabContent();
+            }, 26f, 13f, selected: _presetSaveScope == scope);
+        }
+
         var saveRow = NativeUIStyle.CreateFixedRow(host, 28f, 6f, forceExpandWidth: false);
         NativeUIStyle.CreateInputField(saveRow.transform, "Preset name...", _presetNameInput, v => _presetNameInput = v, 28f);
-        var saveBtn = NativeUIStyle.CreateButton("SavePreset", saveRow.transform, "Save", () =>
+        string saveLabel = "Save " + ScopeLabel(_presetSaveScope);
+        var saveBtn = NativeUIStyle.CreateButton("SavePreset", saveRow.transform, saveLabel, () =>
         {
             var cur = Plugin.ActiveState; // always reads live ActiveState
+            var scope = _presetSaveScope;
             Plugin.Applier.CaptureVanillaSelections(ctx, cur);
             Plugin.Sculpt.SyncDeltasToActiveState();
-            Plugin.Morphs.CaptureAllForPreset(ctx, cur);
-            if (Plugin.Presets.SavePreset(_presetNameInput, cur, out _))
+            if (scope != PresetScope.Body)
+                Plugin.Morphs.CaptureAllForPreset(ctx, cur);
+            if (Plugin.Presets.SavePreset(_presetNameInput, cur, scope, out string savedPath))
             {
-                owner.ShowToast($"Saved preset '{_presetNameInput}'");
+                string savedName = Path.GetFileNameWithoutExtension(savedPath ?? "");
+                if (savedName.EndsWith(".rmpreset", StringComparison.OrdinalIgnoreCase))
+                    savedName = savedName.Substring(0, savedName.Length - ".rmpreset".Length);
+                if (string.IsNullOrEmpty(savedName)) savedName = Persistence.PresetManager.SanitizeName(_presetNameInput);
+                owner.ShowToast($"Saved {ScopeLabel(scope).ToLowerInvariant()} preset '{savedName}'");
                 owner.RebuildCustomTabContent();
             }
+            else
+            {
+                owner.ShowToast("Save failed - see BepInEx log");
+            }
         }, 28f, 13.5f, selected: true);
-        saveBtn.GetComponent<LayoutElement>().minWidth = 76f;
-        saveBtn.GetComponent<LayoutElement>().preferredWidth = 76f;
+        saveBtn.GetComponent<LayoutElement>().minWidth = 96f;
+        saveBtn.GetComponent<LayoutElement>().preferredWidth = 96f;
 
+        NativeUIStyle.CreateText("SaveScopeHint", host, ScopeHint(_presetSaveScope), 12f, NativeUIStyle.TextMuted);
+
+        // ---- Saved presets: filter bar + rows ----
         var presets = Plugin.Presets.ListPresets();
         NativeUIStyle.CreateSectionHeader(host, $"Saved Presets ({presets.Count})", "Reset All", () =>
         {
             ResetAllCustomizationsAsync(ctx, owner).Forget();
         });
 
-        if (presets.Count == 0)
+        int CountOf(PresetScope sc) { int n = 0; foreach (var p in presets) if (p.Scope == sc) n++; return n; }
+        int legacyCount = CountOf(PresetScope.Full);
+        // No "All" tab: the list always shows one kind (Face by default; Legacy only while old full presets exist)
+        if (!_presetListFilter.HasValue || (_presetListFilter == PresetScope.Full && legacyCount == 0))
+            _presetListFilter = PresetScope.Face;
+
+        var filterRow = NativeUIStyle.CreateFixedRow(host, 26f, 5f);
+        void AddFilter(string label, PresetScope? filter, int count)
         {
-            NativeUIStyle.CreateText("NoPresets", host, "No presets saved yet. Stored in BepInEx/plugins/RacemenuAvalon/Presets/", 13f, NativeUIStyle.TextMuted, TextAlignmentOptions.Center);
+            NativeUIStyle.CreateButton("Filter_" + label, filterRow.transform, $"{label} ({count})", () =>
+            {
+                if (_presetListFilter == filter) return;
+                _presetListFilter = filter;
+                owner.RebuildCustomTabContent();
+            }, 26f, 13f, selected: _presetListFilter == filter);
+        }
+        AddFilter("Face", PresetScope.Face, CountOf(PresetScope.Face));
+        AddFilter("Body", PresetScope.Body, CountOf(PresetScope.Body));
+        if (legacyCount > 0)
+            AddFilter("Legacy", PresetScope.Full, legacyCount);
+
+        var shown = _presetListFilter.HasValue ? presets.Where(p => p.Scope == _presetListFilter.Value).ToList() : presets;
+        if (shown.Count == 0)
+        {
+            string empty = presets.Count == 0
+                ? "No presets saved yet. Stored in BepInEx/plugins/RacemenuAvalon/Presets/"
+                : $"No {ScopeLabel(_presetListFilter ?? PresetScope.Face)} presets saved yet.";
+            NativeUIStyle.CreateText("NoPresets", host, empty, 13f, NativeUIStyle.TextMuted, TextAlignmentOptions.Center);
         }
         else
         {
-            foreach (var p in presets)
-            {
-                var preset = p;
-                var row = NativeUIStyle.CreateFixedRow(host, 30f, 6f, forceExpandWidth: false);
-
-                var lbl = NativeUIStyle.CreateText("Name", row.transform, $"{preset.Name}   ({preset.MorphCount} morphs, {preset.SculptVertCount} sculpt)", 14f, NativeUIStyle.TextPrimary);
-                lbl.gameObject.AddComponent<LayoutElement>().flexibleWidth = 1f;
-
-                var loadB = NativeUIStyle.CreateButton("Load_" + preset.Name, row.transform, "Load", () =>
-                {
-                    var loaded = Plugin.Presets.LoadPreset(preset.FilePath);
-                    if (loaded != null)
-                    {
-                        Plugin.ActiveState = loaded;
-                        Plugin.Applier.ApplyAllAsync(ctx, Plugin.ActiveState, includeAssets: true, isPresetLoad: true).Forget();
-                        Plugin.Applier.SaveLatestToCoSave();
-                        owner.ShowToast($"Loaded '{preset.Name}'");
-                        owner.RebuildCustomTabContent(); // rebuild immediately so Save/UI reflect loaded state
-                    }
-                }, 26f, 13f, selected: true);
-                loadB.GetComponent<LayoutElement>().minWidth = 62f;
-                loadB.GetComponent<LayoutElement>().preferredWidth = 62f;
-
-                // Q6 + N8: Two-click confirmation ("Delete?" for 2.5 seconds — re-arms if expired!)
-                bool isArmed = _armedDeletePresetPath == preset.FilePath && Time.unscaledTime < _armedDeleteExpiresAt;
-                if (isArmed)
-                {
-                    var confirmB = NativeUIStyle.CreateButton("ConfirmDel_" + preset.Name, row.transform, "Delete?", () =>
-                    {
-                        if (Time.unscaledTime >= _armedDeleteExpiresAt)
-                        {
-                            _armedDeleteExpiresAt = Time.unscaledTime + 2.5f;
-                            owner.ShowToast("Confirmation expired - click again to delete");
-                            owner.RebuildCustomTabContent();
-                            return;
-                        }
-                        _armedDeletePresetPath = null;
-                        Plugin.Presets.DeletePreset(preset.FilePath);
-                        owner.ShowToast($"Deleted '{preset.Name}'");
-                        owner.RebuildCustomTabContent();
-                    }, 26f, 12f, selected: true);
-                    confirmB.GetComponent<LayoutElement>().minWidth = 64f;
-                    confirmB.GetComponent<LayoutElement>().preferredWidth = 64f;
-                }
-                else
-                {
-                    NativeUIStyle.CreateIconButton("Del_" + preset.Name, row.transform, NativeIcons.CloseX, () =>
-                    {
-                        _armedDeletePresetPath = preset.FilePath;
-                        _armedDeleteExpiresAt = Time.unscaledTime + 2.5f;
-                        owner.RebuildCustomTabContent();
-                    }, 22f);
-                }
-            }
+            foreach (var p in shown)
+                BuildPresetRow(host, ctx, owner, p);
         }
 
         // Collapsible Options (remembers expanded state, non-truncating option labels)
@@ -1864,6 +1900,128 @@ public sealed class NativePanels
             Plugin.Assets.RescanAndReapplyAsync(Plugin.Target, Plugin.ActiveState).Forget();
             owner.ShowToast("Rescanned Assets/ and Packs/ folders");
         }, 28f, 13.5f);
+    }
+
+    private static string ScopeLabel(PresetScope scope) => scope switch
+    {
+        PresetScope.Face => "Face",
+        PresetScope.Body => "Body",
+        _ => "Full"
+    };
+
+    private static string ScopeHint(PresetScope scope) => scope switch
+    {
+        PresetScope.Face => "Face only: head shape & sliders, head sculpt, hair, beard, eyes, brows, face paint.",
+        PresetScope.Body => "Body only: height, fat, muscles, body sculpt & bones, skin tone, body tattoo.",
+        _ => "Everything: face, body, hair, colors, overlays, sculpts and bones."
+    };
+
+    /// <summary>
+    /// One saved preset: [scope badge] name over a muted content line, then its load buttons and delete.
+    /// Full presets get Load + compact Face / Body (load just that half of any full preset); Face / Body presets get a
+    /// single "Load Face" / "Load Body" that never touches the other half.
+    /// </summary>
+    private void BuildPresetRow(RectTransform host, TargetContext ctx, NativeRaceMenuHost owner, Persistence.PresetSummary preset)
+    {
+        var row = NativeUIStyle.CreateFixedRow(host, 38f, 5f, forceExpandWidth: false);
+
+        // Preset name (the old two-line name block collapsed to zero height inside the fixed row, so only the
+        // [Face] / [Full] badge stayed visible)
+        var nameTxt = NativeUIStyle.CreateText("Name", row.transform, preset.Name, 14f, NativeUIStyle.TextPrimary,
+            TextAlignmentOptions.MidlineLeft);
+        var nameLe = nameTxt.gameObject.AddComponent<LayoutElement>();
+        nameLe.minWidth = 60f;
+        nameLe.flexibleWidth = 1f;
+        nameLe.preferredHeight = 22f;
+
+        void AddLoad(string label, PresetScope loadScope, float width, bool primary)
+        {
+            var b = NativeUIStyle.CreateButton($"Load{loadScope}_" + preset.Name, row.transform, label,
+                () => LoadPresetAs(ctx, owner, preset, loadScope), 26f, 13f, selected: primary);
+            var le = b.GetComponent<LayoutElement>();
+            le.minWidth = width;
+            le.preferredWidth = width;
+            le.flexibleWidth = 0f;
+        }
+
+        switch (preset.Scope)
+        {
+            case PresetScope.Face:
+                AddLoad("Load Face", PresetScope.Face, 86f, true);
+                break;
+            case PresetScope.Body:
+                AddLoad("Load Body", PresetScope.Body, 86f, true);
+                break;
+            default:
+                AddLoad("Load", PresetScope.Full, 52f, true);
+                AddLoad("Face", PresetScope.Face, 44f, false);
+                AddLoad("Body", PresetScope.Body, 44f, false);
+                break;
+        }
+
+        // Q6 + N8: Two-click confirmation ("Delete?" for 2.5 seconds — re-arms if expired!)
+        bool isArmed = _armedDeletePresetPath == preset.FilePath && Time.unscaledTime < _armedDeleteExpiresAt;
+        if (isArmed)
+        {
+            var confirmB = NativeUIStyle.CreateButton("ConfirmDel_" + preset.Name, row.transform, "Delete?", () =>
+            {
+                if (Time.unscaledTime >= _armedDeleteExpiresAt)
+                {
+                    _armedDeleteExpiresAt = Time.unscaledTime + 2.5f;
+                    owner.ShowToast("Confirmation expired - click again to delete");
+                    owner.RebuildCustomTabContent();
+                    return;
+                }
+                _armedDeletePresetPath = null;
+                Plugin.Presets.DeletePreset(preset.FilePath);
+                owner.ShowToast($"Deleted '{preset.Name}'");
+                owner.RebuildCustomTabContent();
+            }, 26f, 12f, selected: true);
+            confirmB.GetComponent<LayoutElement>().minWidth = 64f;
+            confirmB.GetComponent<LayoutElement>().preferredWidth = 64f;
+        }
+        else
+        {
+            NativeUIStyle.CreateIconButton("Del_" + preset.Name, row.transform, NativeIcons.CloseX, () =>
+            {
+                _armedDeletePresetPath = preset.FilePath;
+                _armedDeleteExpiresAt = Time.unscaledTime + 2.5f;
+                owner.RebuildCustomTabContent();
+            }, 22f);
+        }
+    }
+
+    /// <summary>
+    /// Loads <paramref name="preset"/> as <paramref name="loadScope"/> (Hero creator and NPC Editor alike). A Face / Body
+    /// file only holds its own half, so it is always loaded as that half and can never wipe the other one.
+    /// </summary>
+    private static void LoadPresetAs(TargetContext ctx, NativeRaceMenuHost owner, Persistence.PresetSummary preset, PresetScope loadScope)
+    {
+        var loaded = Plugin.Presets.LoadPreset(preset.FilePath);
+        if (loaded == null)
+        {
+            owner.ShowToast($"Could not read '{preset.Name}' - see BepInEx log");
+            owner.RebuildCustomTabContent();
+            return;
+        }
+        if (loaded.Scope != PresetScope.Full) loadScope = loaded.Scope;
+
+        // Scoped loads keep the live gender: flag head/hair indices or sculpts saved on the other gender's meshes.
+        var cc = ctx?.ActiveCreator;
+        bool otherGender = loadScope != PresetScope.Full && cc != null && !cc.HasBeenDiscarded &&
+                           loaded.Vanilla != null && loaded.Vanilla.Captured && loaded.Vanilla.Gender >= 0 &&
+                           loaded.Vanilla.Gender != cc.GetGenderIndex();
+
+        Plugin.Applier.ApplyPresetScopeAsync(ctx, loaded, loadScope).Forget();
+
+        string what = loadScope switch
+        {
+            PresetScope.Face => "face of ",
+            PresetScope.Body => "body of ",
+            _ => ""
+        };
+        owner.ShowToast($"Loaded {what}'{preset.Name}'" + (otherGender ? " (saved on the other gender)" : ""));
+        owner.RebuildCustomTabContent(); // rebuild immediately so Save/UI reflect loaded state
     }
 
     // =========================================================================
@@ -1905,7 +2063,7 @@ public sealed class NativePanels
                 if (allowCross || e.GenderFilter == Gender.None || e.GenderFilter == ctx.CurrentGender)
                     list.Add(e);
             }
-            else if (includeCrossGenderVanilla && e.GenderFilter != Gender.None && e.GenderFilter != ctx.CurrentGender)
+            else if (includeCrossGenderVanilla && !ctx.IsNpc && e.GenderFilter != Gender.None && e.GenderFilter != ctx.CurrentGender)
             {
                 list.Add(e);
             }
@@ -1978,6 +2136,11 @@ public sealed class NativePanels
             Plugin.Morphs.ResetCategory(ctx, cur, MorphCategory.All);
             Plugin.BodyMorphs.ForceRestoreBase(ctx);
             Plugin.FaceMorphs.ResetAll(ctx, cur);
+            // Tattoo slots are gone: point the creator's tattoo index at "None" first, so releasing the composite does
+            // not bring a vanilla tattoo back
+            TattooSlots.SetActive(true, 0);
+            TattooSlots.SetActive(false, 0);
+            TattooSlots.SyncCreatorIndices(ctx, cur);
             Plugin.Overlays.ApplyAll(ctx, cur);
             GeneralUndoHistory.RevertDisabledColors(ctx, prevColors, cur.Colors);
             Plugin.Colors.RevertEyeColor(ctx);

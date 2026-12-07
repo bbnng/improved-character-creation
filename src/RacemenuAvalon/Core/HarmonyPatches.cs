@@ -1,7 +1,13 @@
+#if IL2CPP
+extern alias il2cppunitask;
+#endif
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using Awaken.Kandra;
 using Awaken.Kandra.Managers;
+using Awaken.TG.Assets;
+using Awaken.TG.Graphics.Cutscenes;
 using Awaken.TG.MVC;
 using Awaken.TG.Main.Character.Features;
 using Awaken.TG.Main.Fights.NPCs;
@@ -68,10 +74,18 @@ internal static class HarmonyPatches
             AccessTools.Method(typeof(BlendShapesFeature), nameof(BlendShapesFeature.Spawn)),
             postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(BlendShapesFeature_Spawn_Postfix)));
 
-        // 5. Persist RaceMenu state & detach UI when CharacterCreator finishes
+        // 5. Persist RaceMenu state & detach UI when CharacterCreator finishes (or hand off to NPC Editor add-on)
+        TryPatch(harmony,
+            AccessTools.Method(typeof(CharacterCreator), nameof(CharacterCreator.SaveAndClose)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SaveAndClose_Prefix)));
         TryPatch(harmony,
             AccessTools.Method(typeof(CharacterCreator), "ActualSaveAndClose"),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_ActualSaveAndClose_Prefix)));
+
+        // 5b. When CharacterCreator is opened for an NPC, load that NPC's equipped clothes instead of Hero's armor!
+        TryPatch(harmony,
+            AccessTools.Method(typeof(CustomHeroClothes), nameof(CustomHeroClothes.LoadEquipped)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CustomHeroClothes_LoadEquipped_Prefix)));
 
         // 6. Attach native uGUI after CharacterCreator.OnFullyInitialized completes (View, Tabs & Body tab are all live).
         TryPatch(harmony,
@@ -195,6 +209,14 @@ internal static class HarmonyPatches
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SetEyebrowIndex_Prefix)));
         TryPatch(harmony, AccessTools.Method(typeof(CharacterCreator), nameof(CharacterCreator.SetFaceSkinIndex)),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SetFaceSkinIndex_Prefix)));
+        // 15b. Tattoo & Overlay slots: a click on a vanilla Face / Body Tattoo tile assigns that tattoo to the ACTIVE slot
+        //      (None clears only that slot). The click is caught at the tile (CCGridSelectOption.Select, the UI entry for
+        //      mouse and gamepad) and consumed in SetFace/BodyTattooIndex BEFORE CharacterCreator.SetIndex's
+        //      "index == current" early-out, so re-clicking the highlighted tile (or None while already None) always works.
+        //      Programmatic calls (presets, undo, our own highlight sync) pass through untouched.
+        TryPatch(harmony, AccessTools.Method(typeof(Awaken.TG.Main.Heroes.CharacterCreators.Parts.CCGridSelectOption), nameof(Awaken.TG.Main.Heroes.CharacterCreators.Parts.CCGridSelectOption.Select)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CCGridSelectOption_Select_Prefix)),
+            postfix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CCGridSelectOption_Select_Postfix)));
         TryPatch(harmony, AccessTools.Method(typeof(CharacterCreator), nameof(CharacterCreator.SetFaceTattooIndex)),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterCreator_SetFaceTattooIndex_Prefix)));
         TryPatch(harmony, AccessTools.Method(typeof(CharacterCreator), nameof(CharacterCreator.SetBodyTattooIndex)),
@@ -239,11 +261,17 @@ internal static class HarmonyPatches
         try
         {
             if (__instance == null) return;
-            Plugin.Sculpt?.SyncDeltasToActiveState();
-            string heroId = __instance.HeroId.ToString();
-            if (!Persistence.CoSaveManager.IsValidHeroKey(heroId) && Hero.Current != null)
-                heroId = Hero.Current.HeroID.ToString();
-            Plugin.CoSave.SaveForSlot(__instance.SaveFileName, __instance.ID, heroId, Plugin.ActiveState);
+            using (CharacterScope.Hero())
+            {
+                Plugin.Sculpt?.SyncDeltasToActiveState();
+                string heroId = __instance.HeroId.ToString();
+                if (!Persistence.CoSaveManager.IsValidHeroKey(heroId) && Hero.Current != null)
+                    heroId = Hero.Current.HeroID.ToString();
+                Plugin.CoSave.SaveForSlot(__instance.SaveFileName, __instance.ID, heroId, Plugin.HeroState);
+            }
+            // Optional NPC Editor add-on persists its per-save overrides next to the hero co-save
+            string slotKey = !string.IsNullOrEmpty(__instance.SaveFileName) ? __instance.SaveFileName : __instance.ID;
+            Plugin.NpcAddon?.OnGameSaved(slotKey);
         }
         catch (Exception ex)
         {
@@ -257,6 +285,7 @@ internal static class HarmonyPatches
         try
         {
             __state = saveSlot != null && saveSlot.CanLoad();
+            if (__state) Plugin.NpcAddon?.ForceClose();
         }
         catch { }
     }
@@ -266,23 +295,28 @@ internal static class HarmonyPatches
         if (!__state || saveSlot == null) return;
         try
         {
-            var loaded = Plugin.CoSave.LoadForSlot(saveSlot.SaveFileName, saveSlot.ID, saveSlot.HeroId.ToString());
-            if (loaded != null)
+            using (CharacterScope.Hero())
             {
-                Plugin.ActiveState = loaded;
-                Plugin.Log.LogInfo($"[CoSave] Restored RaceMenu profile for slot '{saveSlot.SaveFileName ?? saveSlot.ID}'.");
+                var loaded = Plugin.CoSave.LoadForSlot(saveSlot.SaveFileName, saveSlot.ID, saveSlot.HeroId.ToString());
+                if (loaded != null)
+                {
+                    Plugin.HeroState = loaded;
+                    Plugin.Log.LogInfo($"[CoSave] Restored RaceMenu profile for slot '{saveSlot.SaveFileName ?? saveSlot.ID}'.");
+                }
+                else
+                {
+                    Plugin.HeroState = new RaceMenuState();
+                }
+                // Drop GPU vertices & bound mesh caches for the previous character, then apply the new profile once live
+                Plugin.Sculpt?.ResetSessionState();
+                Plugin.FaceMorphs?.ResetSessionState();
+                Plugin.BodyMorphs?.ResetSessionState();
+                KandraGpu.ClearCache();
+                Plugin.Applier.ResetWatchers();
+                Plugin.Applier.RequestApplyWhenReady(0f);
             }
-            else
-            {
-                Plugin.ActiveState = new RaceMenuState();
-            }
-            // Drop GPU vertices & bound mesh caches for the previous character, then apply the new profile once live
-            Plugin.Sculpt?.ResetSessionState();
-            Plugin.FaceMorphs?.ResetSessionState();
-            Plugin.BodyMorphs?.ResetSessionState();
-            KandraGpu.ClearCache();
-            Plugin.Applier.ResetWatchers();
-            Plugin.Applier.RequestApplyWhenReady(0f);
+            string slotKey = !string.IsNullOrEmpty(saveSlot.SaveFileName) ? saveSlot.SaveFileName : saveSlot.ID;
+            Plugin.NpcAddon?.OnGameLoaded(slotKey);
         }
         catch (Exception ex)
         {
@@ -353,7 +387,11 @@ internal static class HarmonyPatches
             if (__instance == null) return;
             var hero = Hero.Current;
             if (hero != null && RuntimeCompat.Same(__instance.ParentModel, hero))
+            {
                 Plugin.Applier.RequestApplyWhenReady(0f); // fires the very frame Kandra registers the hero meshes
+                return;
+            }
+            Plugin.NpcAddon?.OnFeaturesShown(__instance);
         }
         catch (Exception ex)
         {
@@ -365,8 +403,9 @@ internal static class HarmonyPatches
     {
         try
         {
-            if (__instance == null || Plugin.ActiveState == null) return;
-            TriggerPreviewApply(__instance.Target);
+            if (__instance == null || Plugin.HeroState == null) return;
+            using (CharacterScope.Hero())
+                TriggerPreviewApply(__instance.Target);
         }
         catch (Exception ex)
         {
@@ -378,8 +417,9 @@ internal static class HarmonyPatches
     {
         try
         {
-            if (__instance == null || Plugin.ActiveState == null) return;
-            TriggerPreviewApply(__instance);
+            if (__instance == null || Plugin.HeroState == null) return;
+            using (CharacterScope.Hero())
+                TriggerPreviewApply(__instance);
         }
         catch (Exception ex)
         {
@@ -405,23 +445,39 @@ internal static class HarmonyPatches
     {
         try
         {
-            if (__instance == null || __instance.Features == null || Plugin.ActiveState == null)
+            if (__instance == null || __instance.Features == null) return;
+
+            // Check live CharacterCreator studio first (routes to Hero or to the NPC currently being edited in the studio)
+            var cc = Plugin.NativeUI?.ActiveCreatorModel;
+            if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(__instance.Features, cc.DisplayFeatures))
+            {
+                var studioSession = Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(cc)
+                    ? Plugin.NpcAddon.ActiveCreatorSession
+                    : Plugin.HeroSession;
+                if (studioSession?.State == null) return;
+                if (Plugin.NativeUI != null && Plugin.NativeUI.IsVanillaFaceResetting) return;
+                using var studioFrame = CharacterScope.Push(studioSession);
+                if (studioSession.State.Morphs.Count == 0 && studioSession.State.BodyFat <= 0f) return;
+                Plugin.Target.Refresh();
+                Plugin.Morphs.ApplyAll(Plugin.Target, Plugin.ActiveState);
+                Plugin.NativeUI.ScheduleQuickMorphReapply(0.08f);
+                return;
+            }
+
+            var npcSession = Plugin.NpcAddon?.SessionFor(__instance.Features);
+            if (npcSession != null)
+            {
+                Plugin.NpcAddon.OnBlendShapesSpawned(__instance.Features);
+                return;
+            }
+            using var heroFrame = CharacterScope.Hero();
+            if (Plugin.ActiveState == null)
                 return;
             var st = Plugin.ActiveState;
             if (st.Morphs.Count == 0 && st.BodyFat <= 0f)
                 return;
             if (Plugin.NativeUI != null && Plugin.NativeUI.IsVanillaFaceResetting)
                 return;
-
-            // Handle live CharacterCreator preview (only check when creator is open — zero World.Any<> cost on NPC spawns!)
-            var cc = Plugin.NativeUI?.ActiveCreatorModel;
-            if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(__instance.Features, cc.DisplayFeatures))
-            {
-                Plugin.Target.Refresh();
-                Plugin.Morphs.ApplyAll(Plugin.Target, Plugin.ActiveState);
-                Plugin.NativeUI.ScheduleQuickMorphReapply(0.08f);
-                return;
-            }
 
             // Handle in-world Hero.Current: blendshape weights are plain CPU data -> apply them RIGHT NOW (zero pop-in),
             // then let the readiness poll apply the GPU-side customizations as soon as the meshes are registered.
@@ -442,72 +498,98 @@ internal static class HarmonyPatches
         catch { }
     }
 
-    private static void TattooFeature_ApplyModifications_Prefix(TattooFeature __instance, Material material)
+    /// <summary>
+    /// While the Tattoo &amp; Overlay slots own a zone (any slot occupied), the vanilla TattooFeature must not write the mask:
+    /// the slots' composite already draws every tattoo of that zone (vanilla ones included). Skipping the original also
+    /// leaves the feature's _applied false, so its later CleanupModification never wipes the composite.
+    /// </summary>
+    private static bool TattooFeature_ApplyModifications_Prefix(TattooFeature __instance, Material material)
     {
         try
         {
-            if (__instance == null || material == null) return;
+            if (__instance == null || material == null) return true;
+            var session = ResolveSession(__instance.Features);
+            if (session?.State == null) return true;
+            using var frame = CharacterScope.Push(session);
             bool isFace = RuntimeCompat.Is<FaceTattooFeature>(__instance);
-            if (!Plugin.Overlays.IsZoneActive(isFace)) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
-            Plugin.Overlays.BeforeVanillaTattooApply(material);
+            if (OverlayEngine.OwnsZone(session.State, isFace)) return false;
+            // Not owned (any more) but a stale composite still sits there: hand the slot back to vanilla
+            if (Plugin.Overlays.IsZoneActive(isFace)) Plugin.Overlays.BeforeVanillaTattooApply(material);
         }
         catch { }
+        return true;
     }
 
-    private static void TattooFeature_ApplyModifications_Postfix(TattooFeature __instance)
+    private static void TattooFeature_ApplyModifications_Postfix(TattooFeature __instance, Material material, KandraRenderer renderer)
     {
         try
         {
-            if (__instance == null || Plugin.ActiveState == null) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
-            var colors = Plugin.ActiveState.Colors;
-            // A new base tattoo appeared under the overlay layers: re-composite them on top of it
+            if (__instance == null) return;
+            var session = ResolveSession(__instance.Features);
+            if (session == null || session.State == null) return;
+            using var frame = CharacterScope.Push(session);
             bool isFaceTat = RuntimeCompat.Is<FaceTattooFeature>(__instance);
-            var ovLayers = isFaceTat ? Plugin.ActiveState.FaceOverlays : Plugin.ActiveState.BodyOverlays;
-            bool needOv = ovLayers.Count > 0 || Plugin.Overlays.IsZoneActive(isFaceTat);
-            bool needColor = (isFaceTat && colors.FaceTattooColor.Enabled) || (!isFaceTat && colors.BodyTattooColor.Enabled);
-            if (!needOv && !needColor) return;
+            bool owned = OverlayEngine.OwnsZone(session.State, isFaceTat);
+            var colors = Plugin.ActiveState.Colors;
+            // Legacy single-tattoo colour override (only for states that were never migrated into slots)
+            bool needColor = !owned && ((isFaceTat && colors.FaceTattooColor.Enabled) || (!isFaceTat && colors.BodyTattooColor.Enabled));
+            if (!owned && !needColor) return;
 
-            var tatCtx = TargetContext.FromBodyFeatures(__instance.Features);
+            // A (re)initialized material of an owned zone (new renderer, body reload, preview): the live composite goes
+            // straight onto it; only without one is the zone re-composited.
+            if (owned && Plugin.Overlays.ReassertOnMaterial(isFaceTat, material, renderer)) return;
+
+            var tatCtx = session.IsHero ? TargetContext.FromBodyFeatures(__instance.Features) : session.Target;
             if (tatCtx == null || !tatCtx.IsValid)
             {
                 Plugin.Target.Refresh();
                 tatCtx = Plugin.Target;
             }
-            if (needOv)
+            if (owned)
+            {
                 Plugin.Overlays.RefreshZone(tatCtx, Plugin.ActiveState, isFaceTat);
-            if (isFaceTat && colors.FaceTattooColor.Enabled)
+                return;
+            }
+            if (isFaceTat)
                 Plugin.Colors.ApplyTattooColors(tatCtx, RendererMarkerMaterialType.Face | RendererMarkerMaterialType.Head, colors.FaceTattooColor);
-            else if (!isFaceTat && colors.BodyTattooColor.Enabled)
+            else
                 Plugin.Colors.ApplyTattooColors(tatCtx, RendererMarkerMaterialType.Body, colors.BodyTattooColor);
         }
         catch { }
     }
 
-    private static bool IsPlayerBodyFeatures(BodyFeatures features)
+    /// <summary>
+    /// The character whose RaceMenu profile governs <paramref name="features"/>: the hero (in-world, Character Creator
+    /// preview, Inventory / Character Sheet previews), a customized NPC, or null (any other NPC: leave it alone).
+    /// </summary>
+    private static CharacterSession ResolveSession(BodyFeatures features)
     {
-        if (features == null) return false;
+        if (features == null) return null;
+        var cc = Plugin.NativeUI?.ActiveCreatorModel ?? World.Any<CharacterCreator>();
+        if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(features, cc.DisplayFeatures))
+            return Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(cc)
+                ? Plugin.NpcAddon.ActiveCreatorSession
+                : Plugin.HeroSession;
         var hero = Hero.Current;
         if (hero != null && (RuntimeCompat.Same(features.ParentModel, hero) || RuntimeCompat.Is<HeroRendererBase>(features.ParentModel)))
-            return true;
-        var cc = Plugin.NativeUI?.ActiveCreatorModel;
-        if (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(features, cc.DisplayFeatures))
-            return true;
-        return false;
+            return Plugin.HeroSession;
+        return Plugin.NpcAddon?.SessionFor(features);
     }
 
     private static void EyeColorFeature_ApplyModifications_Postfix(EyeColorFeature __instance, Material material)
     {
         try
         {
+            if (__instance == null || material == null) return;
+            var session = ResolveSession(__instance.Features);
+            if (session == null) return;
+            using var frame = CharacterScope.Push(session);
             var st = Plugin.ActiveState;
             var colors = st?.Colors;
-            if (__instance == null || material == null || colors == null) return;
+            if (colors == null) return;
             bool hasCustomIris = CustomAssetRegistry.IsCustomId(st.Assets?.EyeTextureId);
             bool hasCustomEyeParams = ColorOverrideEngine.HasCustomEyeShaderParams(colors);
             if (!hasCustomIris && !colors.EyeColorEnabled && !hasCustomEyeParams) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
             // Custom iris texture survives every vanilla eye re-spawn
             if (hasCustomIris)
                 Plugin.Assets.OnEyeMaterialModified(material, st);
@@ -525,12 +607,10 @@ internal static class HarmonyPatches
     {
         try
         {
-            if (__instance == null || hair == null || Plugin.ActiveState == null) return;
-            var cc = Plugin.NativeUI?.ActiveCreatorModel;
-            var hero = Hero.Current;
-            bool isOurs = (hero != null && RuntimeCompat.Same(__instance.ParentModel, hero)) ||
-                          (cc != null && !cc.HasBeenDiscarded && RuntimeCompat.Same(__instance, cc.DisplayFeatures));
-            if (!isOurs) return;
+            if (__instance == null || hair == null) return;
+            var session = ResolveSession(__instance);
+            if (session == null || session.State == null) return;
+            using var frame = CharacterScope.Push(session);
 
             var kr = hair.GetComponentInChildren<KandraRenderer>(true);
             // Keep a native hair material template for custom .obj hairs / beards (captured before any custom swap)
@@ -543,10 +623,19 @@ internal static class HarmonyPatches
             }
 
             Plugin.Target.Refresh();
+            if (!session.IsHero && Plugin.Target.IsValid)
+            {
+                // A customized NPC re-spawned its own hair / beard: keep it hidden under a custom one
+                var a = Plugin.ActiveState.Assets;
+                string customId = hair.IsBeard ? a?.BeardAssetId : a?.HairAssetId;
+                if (CustomAssetRegistry.IsCustomId(customId))
+                    CustomAssetRegistry.SetNpcVanillaHairHidden(Plugin.Target, hair.IsBeard, hidden: true);
+            }
             if (Plugin.ActiveState.Morphs.Count > 0)
             {
                 Plugin.Morphs.ApplyAll(Plugin.Target, Plugin.ActiveState);
-                Plugin.NativeUI.ScheduleQuickMorphReapply(0.08f);
+                if (session.IsHero || ReferenceEquals(session, CharacterScope.EditSession))
+                    Plugin.NativeUI.ScheduleQuickMorphReapply(0.08f);
             }
 
             var colors = Plugin.ActiveState.Colors;
@@ -561,10 +650,28 @@ internal static class HarmonyPatches
         catch { }
     }
 
-    private static void CharacterCreator_ActualSaveAndClose_Prefix()
+    private static bool CharacterCreator_SaveAndClose_Prefix(CharacterCreator __instance)
     {
         try
         {
+            if (__instance != null && Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(__instance))
+                return !Plugin.NpcAddon.OnCharacterCreatorSaveAndClose(__instance);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError($"[Harmony.NpcSaveAndClose] {ex}");
+        }
+        return true;
+    }
+
+    private static bool CharacterCreator_ActualSaveAndClose_Prefix(CharacterCreator __instance)
+    {
+        try
+        {
+            if (__instance != null && Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(__instance))
+                return !Plugin.NpcAddon.OnCharacterCreatorSaveAndClose(__instance);
+
+            using var heroFrame = CharacterScope.Hero();
             // Preserve active prologue GeneralBodyState (e.g. Red Death) across ActualSaveAndClose's TryReloadBodyWithEquips()
             _preserveBodyStateUntil = Time.unscaledTime + 6f;
             Plugin.Sculpt.SyncDeltasToActiveState();
@@ -574,6 +681,42 @@ internal static class HarmonyPatches
             Plugin.NativeUI.Detach(suppressCurrent: true); // prevent re-attach during ToBlack/reload window
         }
         catch { }
+        return true;
+    }
+
+    private static bool CustomHeroClothes_LoadEquipped_Prefix(
+        CustomHeroClothes __instance,
+#if IL2CPP
+        ref il2cppunitask::Cysharp.Threading.Tasks.UniTask __result)
+#else
+        ref Cysharp.Threading.Tasks.UniTask __result)
+#endif
+    {
+        try
+        {
+            if (__instance == null || Plugin.NpcAddon == null) return true;
+            var clothRefs = new List<ARAssetReference>();
+            if (!Plugin.NpcAddon.TryGetStudioNpcClothes(__instance, clothRefs))
+                return true;
+
+            for (int i = 0; i < clothRefs.Count; i++)
+            {
+                var r = clothRefs[i];
+                if (r != null && r.IsSet)
+                    __instance.Equip(r.DeepCopy());
+            }
+#if IL2CPP
+            __result = il2cppunitask::Cysharp.Threading.Tasks.UniTask.CompletedTask;
+#else
+            __result = Cysharp.Threading.Tasks.UniTask.CompletedTask;
+#endif
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.CustomHeroClothes] {ex.Message}");
+            return true;
+        }
     }
 
     private static void CharacterCreator_OnFullyInitialized_Postfix(CharacterCreator __instance)
@@ -634,6 +777,7 @@ internal static class HarmonyPatches
             Plugin.BodyMorphs?.ResetSessionState();
             ClearFaceMorphsAndSculptsForVanillaChange();
             Plugin.Assets?.ClearAllCustomForVanillaReset(Plugin.Target, Plugin.ActiveState);
+            ClearTattooSlotsForVanillaPreset();
         }
         catch { }
         return true;
@@ -737,14 +881,17 @@ internal static class HarmonyPatches
         catch { }
     }
 
-    private static void CharacterCreator_SetGenderIndex_Prefix(CharacterCreator __instance, int index)
+    private static bool CharacterCreator_SetGenderIndex_Prefix(CharacterCreator __instance, int index)
     {
         try
         {
-            if (__instance == null || Plugin.NativeUI == null || Plugin.NativeUI.SuppressNextPresetRefresh) return;
+            if (__instance == null || Plugin.NativeUI == null || Plugin.NativeUI.SuppressNextPresetRefresh) return true;
             _fCreatorChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
-            if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return;
-            if (index == __instance.GetGenderIndex()) return;
+            if (_fCreatorChangingLock?.GetValue(__instance) is bool locked && locked) return true;
+            if (index == __instance.GetGenderIndex()) return true;
+
+            if (Plugin.NpcAddon != null && !Plugin.NpcAddon.AllowGenderChange(__instance))
+                return false;
 
             // Restore outgoing gender's GPU body meshes cleanly & reset all body proportions/morphs before switching gender!
             Plugin.BodyMorphs?.ResetSessionState();
@@ -754,6 +901,7 @@ internal static class HarmonyPatches
             Plugin.Assets?.ClearAllCustomForVanillaReset(Plugin.Target, Plugin.ActiveState);
         }
         catch { }
+        return true;
     }
 
     private static void CharacterCreator_PresetOrGender_Prefix(CharacterCreator __instance)
@@ -768,6 +916,7 @@ internal static class HarmonyPatches
             Plugin.BodyMorphs?.ResetSessionState();
             ClearFaceMorphsAndSculptsForVanillaChange();
             Plugin.Assets?.ClearAllCustomForVanillaReset(Plugin.Target, Plugin.ActiveState);
+            ClearTattooSlotsForVanillaPreset();
         }
         catch { }
     }
@@ -787,10 +936,12 @@ internal static class HarmonyPatches
     {
         try
         {
-            var st = Plugin.ActiveState;
-            if (__instance == null || material == null || st?.Assets == null) return;
+            if (__instance == null || material == null) return;
+            var session = ResolveSession(__instance.Features);
+            var st = session?.State;
+            if (st?.Assets == null) return;
             if (!CustomAssetRegistry.IsCustomId(st.Assets.EyebrowAssetId)) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
+            using var frame = CharacterScope.Push(session);
             Plugin.Assets.OnEyebrowMaterialModified(material, st);
         }
         catch { }
@@ -800,12 +951,14 @@ internal static class HarmonyPatches
     {
         try
         {
-            var st = Plugin.ActiveState;
-            if (__instance == null || material == null || st?.Assets == null) return;
+            if (__instance == null || material == null) return;
+            var session = ResolveSession(__instance.Features);
+            var st = session?.State;
+            if (st?.Assets == null) return;
             bool isFace = RuntimeCompat.Is<FaceSkinTexturesFeature>(__instance);
             string id = isFace ? st.Assets.FaceSkinAssetId : st.Assets.BodySkinAssetId;
             if (!CustomAssetRegistry.IsCustomId(id)) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
+            using var frame = CharacterScope.Push(session);
             Plugin.Assets.OnSkinMaterialModified(material, isFace, st);
         }
         catch { }
@@ -815,14 +968,17 @@ internal static class HarmonyPatches
     {
         try
         {
-            var st = Plugin.ActiveState;
-            if (__instance == null || st == null) return;
+            if (__instance == null) return;
+            var session = ResolveSession(__instance.Features);
+            var st = session?.State;
+            if (st == null) return;
+            using var frame = CharacterScope.Push(session);
             bool isFace = RuntimeCompat.Is<FaceTattooFeature>(__instance);
-            bool hasOv = Plugin.Overlays.IsZoneActive(isFace) || (isFace ? st.FaceOverlays : st.BodyOverlays).Count > 0;
-            if (!hasOv) return;
-            if (!IsPlayerBodyFeatures(__instance.Features)) return;
-            Plugin.Overlays.ForgetBase(isFace);
-            Plugin.Overlays.RefreshZone(TargetContext.FromBodyFeatures(__instance.Features), st, isFace);
+            // A vanilla feature that had applied before the slots took the zone over just wiped the material: put the
+            // slots' composite back (an un-owned zone is vanilla's business).
+            if (!OverlayEngine.OwnsZone(st, isFace)) return;
+            var ctx = session.IsHero ? TargetContext.FromBodyFeatures(__instance.Features) : session.Target;
+            Plugin.Overlays.RefreshZone(ctx, st, isFace);
         }
         catch { }
     }
@@ -831,11 +987,14 @@ internal static class HarmonyPatches
     {
         try
         {
-            if (__instance == null || Plugin.ActiveState?.Assets == null) return;
-            var a = Plugin.ActiveState.Assets;
+            if (__instance == null) return;
+            var session = ResolveSession(__instance);
+            var a = session?.State?.Assets;
+            if (a == null) return;
             if (!CustomAssetRegistry.IsCustomId(a.HairAssetId) && !CustomAssetRegistry.IsCustomId(a.BeardAssetId)) return;
-            if (!IsPlayerBodyFeatures(__instance)) return;
-            Plugin.Assets.RefreshCustomHairColors(TargetContext.FromBodyFeatures(__instance), Plugin.ActiveState);
+            using var frame = CharacterScope.Push(session);
+            var hairCtx = session.IsHero ? TargetContext.FromBodyFeatures(__instance) : session.Target;
+            Plugin.Assets.RefreshCustomHairColors(hairCtx, Plugin.ActiveState);
         }
         catch { }
     }
@@ -858,9 +1017,48 @@ internal static class HarmonyPatches
     private static void CharacterCreator_SetHairIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.Hair, index, __instance?.GetHairIndex() ?? -1);
     private static void CharacterCreator_SetBeardIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.Beard, index, __instance?.GetBeardIndex() ?? -1);
     private static void CharacterCreator_SetEyebrowIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.Eyebrows, index, __instance?.GetEyebrowIndex() ?? -1);
-    private static void CharacterCreator_SetFaceSkinIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.FaceSkin, index, __instance?.GetFaceSkinIndex() ?? -1);
-    private static void CharacterCreator_SetFaceTattooIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.FaceTattoo, index, __instance?.GetFaceTattooIndex() ?? -1);
-    private static void CharacterCreator_SetBodyTattooIndex_Prefix(CharacterCreator __instance, int index) => OnVanillaPart(__instance, CustomAssetCategory.BodyTattoo, index, __instance?.GetBodyTattooIndex() ?? -1);
+    private static void CharacterCreator_SetFaceSkinIndex_Prefix(CharacterCreator __instance, int index)
+    {
+        OnVanillaPart(__instance, CustomAssetCategory.FaceSkin, index, __instance?.GetFaceSkinIndex() ?? -1);
+        try
+        {
+            // When picking a vanilla FaceSkin on an NPC, drop any stale NPC BodySkin so Face & Body share the matching base skin!
+            if (__instance != null && Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(__instance) &&
+                __instance.DisplayFeatures != null && __instance.DisplayFeatures.BodySkin != null)
+            {
+                __instance.DisplayFeatures.BodySkin = null;
+            }
+        }
+        catch { }
+    }
+    // Tattoo & Overlay slots: vanilla tile clicks are routed to the active slot (see 15b in Install).
+    private static void CCGridSelectOption_Select_Prefix() => TattooSlots.GridClickActive = true;
+    private static void CCGridSelectOption_Select_Postfix() => TattooSlots.GridClickActive = false;
+
+    private static bool CharacterCreator_SetFaceTattooIndex_Prefix(CharacterCreator __instance, int index) =>
+        !TattooSlots.HandleVanillaTileClick(__instance, isFace: true, index);
+
+    private static bool CharacterCreator_SetBodyTattooIndex_Prefix(CharacterCreator __instance, int index) =>
+        !TattooSlots.HandleVanillaTileClick(__instance, isFace: false, index);
+
+    /// <summary>A vanilla preset / randomize re-rolls the whole look: the tattoo slots start over from what it spawns
+    /// (seeded into slot 1 when the Tattoos tab opens), so the preset's own tattoo is not hidden behind old slots.</summary>
+    private static void ClearTattooSlotsForVanillaPreset()
+    {
+        var st = Plugin.ActiveState;
+        if (st == null) return;
+        bool face = TattooSlots.HasAny(st, true), body = TattooSlots.HasAny(st, false);
+        st.FaceOverlays.Clear();
+        st.BodyOverlays.Clear();
+        TattooSlots.SetActive(true, 0);
+        TattooSlots.SetActive(false, 0);
+        var ctx = Plugin.Target;
+        if (ctx == null || !ctx.IsValid) return;
+        // Re-spawn the (suppressed) vanilla feature: if vanilla skips the refresh (same preset clicked again) the
+        // character still shows its tattoo, which the Tattoos tab then seeds back into slot 1.
+        if (face) Plugin.Overlays.Restore(ctx, isFace: true, respawnVanilla: true);
+        if (body) Plugin.Overlays.Restore(ctx, isFace: false, respawnVanilla: true);
+    }
 
     private static bool RaycastHandlerSource_ProvideHandlers_Prefix()
     {
@@ -895,9 +1093,30 @@ internal static class HarmonyPatches
     {
         try
         {
-            Plugin.Bones?.ApplyTransformsToSkeleton();
+            using (CharacterScope.Hero())
+                Plugin.Bones?.ApplyTransformsToSkeleton();
         }
         catch { }
+        // Weapon sockets follow the edited (GPU) hands. Must run here: after animation, before Kandra reads the bones of a
+        // held bow and before the weapons' Drake render entities are synced from their Transforms.
+        try
+        {
+            using (CharacterScope.Hero())
+                Plugin.Bones?.UpdateHeldItemAnchors();
+        }
+        catch { }
+        // Customized NPCs with bone / height / body-fat edits (each with its own rig binding)
+        var npcs = Plugin.NpcAddon?.GetBoneSessions();
+        if (npcs == null) return;
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            try
+            {
+                using (CharacterScope.Push(npcs[i]))
+                    npcs[i].Bones.ApplyTransformsToSkeleton();
+            }
+            catch { }
+        }
     }
 
     private static void MeshManager_RegisterMesh_Prefix(KandraMesh mesh, out bool __state)
@@ -921,10 +1140,24 @@ internal static class HarmonyPatches
 
     private static void RigManager_UnlockBuffer_Prefix(RigManager __instance)
     {
+        // One pass over every driven rig: hero (+ its Inventory / Character Sheet preview rig) and every nearby
+        // customized NPC. Destroyed / unregistered NPC rigs simply have no Kandra memory region and are skipped.
         try
         {
-            Plugin.Bones?.InjectScaledBonesIntoKandra(__instance);
+            using (CharacterScope.Hero())
+                Plugin.Bones?.InjectScaledBonesIntoKandra(__instance);
         }
         catch { }
+        var npcs = Plugin.NpcAddon?.GetBoneSessions();
+        if (npcs == null) return;
+        for (int i = 0; i < npcs.Count; i++)
+        {
+            try
+            {
+                using (CharacterScope.Push(npcs[i]))
+                    npcs[i].Bones.InjectScaledBonesIntoKandra(__instance);
+            }
+            catch { }
+        }
     }
 }

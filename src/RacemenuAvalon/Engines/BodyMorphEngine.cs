@@ -1912,7 +1912,7 @@ public sealed unsafe class BodyMorphEngine
 
         // Give this character private mesh copies before binding, so our GPU writes never reach NPCs sharing the assets.
         // While Kandra releases a registered renderer this returns false; MeshIsolation.IsolationCompleted re-applies.
-        if (!MeshIsolation.EnsureIsolated(ctx.Renderers))
+        if (!MeshIsolation.EnsureIsolated(ctx))
             return false;
         sig = ComputeRendererSignature(ctx); // renderers may have just switched to their copies
 

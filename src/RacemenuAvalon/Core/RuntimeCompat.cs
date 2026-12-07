@@ -48,6 +48,17 @@ public static class RuntimeCompat
     /// <summary><c>o is T</c> (IL2CPP: checks the real native type).</summary>
     public static bool Is<T>(object o) where T : class => As<T>(o) != null;
 
+    /// <summary>A game model passed where the API wants the <c>IModel</c> interface (IL2CPP proxies implement no interfaces).</summary>
+    public static Awaken.TG.MVC.IModel AsModel(Awaken.TG.MVC.Model model)
+    {
+        if (model == null) return null;
+#if IL2CPP
+        return model.Cast<Awaken.TG.MVC.IModel>();
+#else
+        return model;
+#endif
+    }
+
 #if IL2CPP
     private static class CastCache<T> where T : class
     {

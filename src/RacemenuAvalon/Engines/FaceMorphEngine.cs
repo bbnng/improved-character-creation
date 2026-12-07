@@ -2404,7 +2404,7 @@ public sealed unsafe class FaceMorphEngine
             return true;
 
         // Private mesh copies first (see BodyMorphEngine.EnsureBound): never deform a mesh NPCs share.
-        if (!MeshIsolation.EnsureIsolated(ctx.Renderers))
+        if (!MeshIsolation.EnsureIsolated(ctx))
             return false;
         sig = ComputeHeadSignature(ctx); // renderers may have just switched to their copies
 

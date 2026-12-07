@@ -13,13 +13,41 @@ using UnityEngine;
 
 namespace RacemenuAvalon.Core;
 
+/// <summary>Which groups of a character's renderers need private mesh copies (see <see cref="Engines.MeshIsolation"/>).</summary>
+[Flags]
+public enum IsolationNeeds
+{
+    None = 0,
+    /// <summary>Head + head-mounted companions (eyes, brows, lashes, teeth, hair, beard) + the body mesh carrying the back of the skull.</summary>
+    Face = 1,
+    /// <summary>Body skin + every skinned clothing / armour piece that follows body morphs and body sculpts.</summary>
+    Body = 2,
+    All = Face | Body
+}
+
 /// <summary>
-/// Resolves the active customization target: either the open vanilla CharacterCreator preview hero
-/// or the live in-game Hero.Current body.
+/// Resolves a customization target: the open vanilla CharacterCreator preview hero, the live in-game Hero.Current body,
+/// a preview (<see cref="FromBodyFeatures"/>) or a world NPC (<see cref="FromNpc"/>).
 /// </summary>
 public sealed class TargetContext
 {
     public bool IsCharacterCreator { get; private set; }
+
+    /// <summary>The world NPC this context targets (null for the hero / creator / previews).</summary>
+    public NpcElement Npc { get; private set; }
+    /// <summary>When an NPC is being edited inside the real CharacterCreator studio, routes Refresh() to the studio preview.</summary>
+    public CharacterCreator StudioCreator { get; set; }
+    public bool IsNpc => Npc != null && !IsCharacterCreator;
+    /// <summary>Stable per-save key of the NPC (its Location ID), null for the hero.</summary>
+    public string NpcKey { get; private set; }
+    public string DisplayName { get; set; } = "";
+
+    /// <summary>
+    /// For NPCs only: which renderer groups get private mesh copies. The hero / creator / previews always isolate every
+    /// renderer (unchanged behaviour); an NPC only clones what will actually receive GPU vertex writes, so customized NPCs
+    /// spend as little of Kandra's world-shared vertex / bind-pose / blend-shape pools as possible.
+    /// </summary>
+    public IsolationNeeds Isolation { get; set; } = IsolationNeeds.All;
     public CharacterCreator ActiveCreator { get; private set; }
     public BodyFeatures Features { get; private set; }
     public GameObject RootObject { get; private set; }
@@ -33,9 +61,40 @@ public sealed class TargetContext
 
     public bool Refresh()
     {
-        ActiveCreator = World.Any<CharacterCreator>();
-        if (ActiveCreator != null && !ActiveCreator.HasBeenDiscarded)
+        if (StudioCreator != null && !StudioCreator.HasBeenDiscarded)
         {
+            var display = StudioCreator.DisplayFeatures;
+            var go = display?.SafeGameObject;
+            if (display != null && go != null)
+            {
+                ActiveCreator = StudioCreator;
+                IsCharacterCreator = true;
+                Features = display;
+                RootObject = go;
+                Rig = go.GetComponentInChildren<KandraRig>(true);
+                Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+                Markers = go.GetComponentInChildren<RenderersMarkers>(true);
+                ActiveCamera = StudioCreator.HeroRenderer?.Camera ?? Camera.main;
+                return true;
+            }
+            // Studio preview is still loading: never fall through to the world NPC mid-load
+            ActiveCreator = StudioCreator;
+            IsCharacterCreator = true;
+            Features = null;
+            RootObject = null;
+            Rig = null;
+            Renderers = Array.Empty<KandraRenderer>();
+            Markers = null;
+            ActiveCamera = StudioCreator.HeroRenderer?.Camera ?? Camera.main;
+            return false;
+        }
+
+        if (Npc != null) return RefreshNpc();
+
+        var cc = World.Any<CharacterCreator>();
+        if (cc != null && !cc.HasBeenDiscarded && Plugin.NpcAddon?.IsNpcCreator(cc) != true)
+        {
+            ActiveCreator = cc;
             var display = ActiveCreator.DisplayFeatures;
             var go = display?.SafeGameObject;
             if (display != null && go != null)
@@ -78,6 +137,110 @@ public sealed class TargetContext
         Markers = null;
         ActiveCamera = null;
         return false;
+    }
+
+    public static BodyFeatures FeaturesOfNpc(NpcElement npc)
+    {
+        if (npc == null) return null;
+        try { return npc.TryGetElement<BodyFeatures>(); }
+        catch { return null; }
+    }
+
+    private bool RefreshNpc()
+    {
+        IsCharacterCreator = false;
+        ActiveCreator = null;
+        var npc = Npc;
+        BodyFeatures features = null;
+        GameObject go = null;
+        try
+        {
+            if (!npc.HasBeenDiscarded)
+            {
+                features = FeaturesOfNpc(npc);
+                go = features?.SafeGameObject;
+            }
+        }
+        catch { features = null; go = null; }
+
+        if (features == null || go == null)
+        {
+            Features = null;
+            RootObject = null;
+            Rig = null;
+            Renderers = Array.Empty<KandraRenderer>();
+            Markers = null;
+            ActiveCamera = null;
+            return false;
+        }
+
+        Features = features;
+        RootObject = go;
+        Rig = go.GetComponentInChildren<KandraRig>(true);
+        Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+        Markers = go.GetComponentInChildren<RenderersMarkers>(true);
+        ActiveCamera = Camera.main;
+        return true;
+    }
+
+    /// <summary>A context bound to a world NPC; <see cref="Refresh"/> re-resolves the NPC's (re)spawned body every time.</summary>
+    public static TargetContext FromNpc(NpcElement npc, string key, string displayName)
+    {
+        if (npc == null) return null;
+        var ctx = new TargetContext
+        {
+            Npc = npc,
+            NpcKey = key,
+            DisplayName = displayName ?? "",
+            Isolation = IsolationNeeds.None
+        };
+        ctx.RefreshNpc();
+        return ctx;
+    }
+
+    /// <summary>
+    /// True when <paramref name="r"/> belongs to a renderer group listed in <see cref="Isolation"/> (always true outside NPCs).
+    /// Head companions follow face sliders / head sculpts; everything else (skin + clothing) follows body morphs / sculpts.
+    /// The body skin also carries the back of the skull, so face edits need it too.
+    /// </summary>
+    public bool ShouldIsolate(KandraRenderer r, KandraRenderer head)
+    {
+        if (!IsNpc) return true;
+        if (r == null) return false;
+        var needs = Isolation;
+        if (needs == IsolationNeeds.None) return false;
+        if (needs == IsolationNeeds.All) return true;
+        if (head != null && RuntimeCompat.Same(r, head)) return (needs & IsolationNeeds.Face) != 0;
+        var mesh = r.rendererData.mesh;
+        string mn = mesh != null ? (mesh.Name ?? "") : "";
+        if (IsHeadCompanionMeshName(mn)) return (needs & IsolationNeeds.Face) != 0;
+        if ((needs & IsolationNeeds.Body) != 0) return true;
+        // Face only: the body skin (back / top of the skull lives on the body mesh)
+        return mn.IndexOf("body", StringComparison.OrdinalIgnoreCase) >= 0 &&
+               mn.IndexOf("fpp", StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    public static bool IsHeadCompanionMeshName(string meshName)
+    {
+        string ml = (meshName ?? "").ToLowerInvariant();
+        return ml.Contains("head") || ml.Contains("face") || ml.Contains("hair") || ml.Contains("beard") ||
+               ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth") || ml.Contains("tongue");
+    }
+
+    /// <summary>The renderers <see cref="Engines.MeshIsolation"/> should give private copies to (all of them outside NPCs).</summary>
+    public List<KandraRenderer> GetRenderersToIsolate()
+    {
+        var list = new List<KandraRenderer>(Renderers.Length);
+        if (!IsNpc)
+        {
+            list.AddRange(Renderers);
+            return list;
+        }
+        if (Isolation == IsolationNeeds.None) return list;
+        var head = FindHeadRenderer();
+        foreach (var r in Renderers)
+            if (ShouldIsolate(r, head)) list.Add(r);
+        return list;
     }
 
     public static CharacterCreatorTemplate GetTemplate()

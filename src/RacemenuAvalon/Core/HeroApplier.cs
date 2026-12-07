@@ -28,15 +28,22 @@ public sealed class HeroApplier
     private bool _applying;
     public bool IsApplying => _applying;
 
-    private struct QueuedApply
+    /// <summary>One apply pass (also the queued "next" pass while another apply is still running).</summary>
+    private sealed class ApplyRequest
     {
-        public bool HasValue;
+        public CharacterSession Session;
         public TargetContext Ctx;
         public RaceMenuState State;
         public bool IncludeAssets;
         public bool IsPresetLoad;
+        /// <summary>Preset loads only: which half of the character this load replaces.</summary>
+        public PresetScope Scope = PresetScope.Full;
+        /// <summary>Preset loads only: the loaded file carried vanilla creator indices, so restore them in the creator.</summary>
+        public bool ReloadVanilla;
+        /// <summary>Preset loads only: the state that was on the character before (clears stale assets / colors / morph keys).</summary>
+        public RaceMenuState Previous;
     }
-    private QueuedApply _queuedApply;
+    private ApplyRequest _queuedApply;
 
     // v1.16.0: readiness-driven (not timer-driven) re-application + continuous in-world/preview watcher
     private bool _pending;
@@ -295,7 +302,7 @@ public sealed class HeroApplier
         if (renderer == null) return;
         try
         {
-            var root = Plugin.Target?.RootObject;
+            var root = Plugin.HeroSession.Target?.RootObject;
             if (root != null && renderer.transform.IsChildOf(root.transform))
             {
                 _gpuReapplyRequested = true; // in-world hero or Character Creator preview (see UpdateGpuReapply)
@@ -356,7 +363,8 @@ public sealed class HeroApplier
         }
     }
 
-    private static int ComputeTargetSignature(TargetContext ctx)
+    /// <summary>Root + renderer + mesh instance ids (a respawn, gear / LOD swap or finished mesh isolation changes it).</summary>
+    public static int ComputeTargetSignature(TargetContext ctx)
     {
         unchecked
         {
@@ -376,7 +384,7 @@ public sealed class HeroApplier
     /// Disabled renderers (e.g. the first-person-hidden head) never block unless <paramref name="requireActive"/> is set.
     /// <paramref name="coreReady"/> = at least one active renderer is live (or nothing is active at all when !requireActive).
     /// </summary>
-    private static bool IsTargetReady(TargetContext ctx, out bool coreReady, bool requireActive = false, bool requireHead = false)
+    public static bool IsTargetReady(TargetContext ctx, out bool coreReady, bool requireActive = false, bool requireHead = false)
     {
         coreReady = false;
         var mgr = KandraRendererManager.Instance;
@@ -430,49 +438,149 @@ public sealed class HeroApplier
         state.Vanilla.BodyTattooColor = cc.GetBodyTattooColorIndex();
     }
 
-    public async UniTask ApplyAllAsync(TargetContext ctx, RaceMenuState state, bool includeAssets = true, bool isPresetLoad = false)
+    public UniTask ApplyAllAsync(TargetContext ctx, RaceMenuState state, bool includeAssets = true, bool isPresetLoad = false)
     {
-        if (ctx == null || !ctx.IsValid || state == null) return;
+        return RunApplyAsync(new ApplyRequest
+        {
+            Session = CharacterScope.Current,
+            Ctx = ctx,
+            State = state,
+            IncludeAssets = includeAssets,
+            IsPresetLoad = isPresetLoad,
+            Scope = PresetScope.Full,
+            ReloadVanilla = isPresetLoad && state?.Vanilla != null && state.Vanilla.Captured
+        });
+    }
+
+    /// <summary>
+    /// Loads <paramref name="loadedPreset"/> onto the current character as a <paramref name="loadScope"/> preset (Hero creator
+    /// and NPC Editor alike). The live sculpt deltas and live vanilla creator selections are folded into the current state
+    /// FIRST, then only the <paramref name="loadScope"/> half is merged over it (RaceMenuState.MergeScope), so the untouched
+    /// half of the character is never lost. Any Full preset can be loaded as Face or Body only.
+    /// </summary>
+    public UniTask ApplyPresetScopeAsync(TargetContext ctx, RaceMenuState loadedPreset, PresetScope loadScope)
+    {
+        if (ctx == null || !ctx.IsValid || loadedPreset == null) return UniTask.CompletedTask;
+
+        var current = Plugin.ActiveState ?? new RaceMenuState();
+        Plugin.Sculpt.SyncDeltasToActiveState();   // head + body sculpts currently on the meshes
+        CaptureVanillaSelections(ctx, current);    // live creator indices (gender, body normals, skin, hair, ...)
+        var previous = current.Clone();
+
+        var next = current.Clone();
+        RaceMenuState.MergeScope(next, loadedPreset, loadScope);
+        next.Scope = PresetScope.Full; // the live character state is always a full state
+        Plugin.ActiveState = next;
+
+        // latest.json is the HERO's profile: never overwrite it while a preset is loaded onto an NPC
+        if (CharacterScope.IsHeroCurrent)
+            SaveLatestToCoSave();
+
+        return RunApplyAsync(new ApplyRequest
+        {
+            Session = CharacterScope.Current,
+            Ctx = ctx,
+            State = next,
+            IncludeAssets = true,
+            IsPresetLoad = true,
+            Scope = loadScope,
+            ReloadVanilla = loadedPreset.Vanilla != null && loadedPreset.Vanilla.Captured,
+            Previous = previous
+        });
+    }
+
+    private async UniTask RunApplyAsync(ApplyRequest req)
+    {
+        if (req?.Ctx == null || !req.Ctx.IsValid || req.State == null) return;
         if (_applying)
         {
             // Never silently drop a preset load or undo/redo that arrives while an earlier apply is still running.
-            _queuedApply = new QueuedApply
+            var q = _queuedApply;
+            if (q != null)
             {
-                HasValue = true,
-                Ctx = ctx,
-                State = state,
-                IncludeAssets = _queuedApply.HasValue ? (_queuedApply.IncludeAssets || includeAssets) : includeAssets,
-                IsPresetLoad = _queuedApply.HasValue ? (_queuedApply.IsPresetLoad || isPresetLoad) : isPresetLoad
-            };
+                req.IncludeAssets |= q.IncludeAssets;
+                req.ReloadVanilla |= q.ReloadVanilla;
+                if (q.IsPresetLoad)
+                {
+                    // Two different scoped loads stacked up: the merged State already holds both, apply it in full.
+                    req.Scope = req.IsPresetLoad && req.Scope == q.Scope ? req.Scope : PresetScope.Full;
+                    req.Previous = q.Previous ?? req.Previous; // the older snapshot is what is really on the character
+                    req.IsPresetLoad = true;
+                }
+            }
+            _queuedApply = req;
             return;
         }
         _applying = true;
+        // The character this apply is for (hero, or the NPC open in the NPC Editor). Code after each await runs again
+        // inside a frame for it, so a character switch while assets load can never route engines to the wrong body.
+        var session = req.Session ?? CharacterScope.Current;
+        var ctx = req.Ctx;
+        var state = req.State;
+        var scope = req.IsPresetLoad ? req.Scope : PresetScope.Full;
+        var previous = req.IsPresetLoad ? req.Previous : null;
         try
         {
-            // 1. On Preset Load inside CharacterCreator, restore vanilla gender/face/hair/beard/eyes/skin/tattoos FIRST!
-            if (isPresetLoad && ctx.IsCharacterCreator && ctx.ActiveCreator != null &&
+            // 1. On Preset Load inside CharacterCreator, restore the vanilla creator selections of the loaded half FIRST.
+            //    Full / Face: one RefreshPreset() (Face keeps the live gender + body indices, see MergeScope).
+            //    Body: only the 4 body setters - never RefreshPreset(), which would re-spawn the head, hair and face.
+            bool vanillaResetRan = false;
+            if (req.IsPresetLoad && req.ReloadVanilla && ctx.IsCharacterCreator && ctx.ActiveCreator != null &&
                 state.Vanilla != null && state.Vanilla.Captured)
             {
-                await ApplyVanillaSelectionsAsync(ctx.ActiveCreator, state.Vanilla);
+                if (scope == PresetScope.Body)
+                {
+                    await ApplyVanillaBodySelectionsAsync(ctx.ActiveCreator, state.Vanilla);
+                }
+                else
+                {
+                    vanillaResetRan = await ApplyVanillaSelectionsAsync(ctx.ActiveCreator, state.Vanilla,
+                        keepLiveGender: scope == PresetScope.Face, dropNpcBodySkin: true);
+                }
                 ctx.Refresh();
                 if (!ctx.IsValid) return;
             }
 
-            // 2. Apply custom disk assets (hairs, beards, eyes, brows, skins, tattoos)
-            if (includeAssets)
-                await ApplySelectedAssetsAsync(ctx, state);
+            // 2. Custom disk assets (hairs, beards, eyes, brows, skins, tattoos): drop the ones this load cleared, then
+            //    apply the selected ones. After a vanilla RefreshPreset() every slot is re-asserted (it re-spawns parts
+            //    of both halves); a Body-only load touches only the body slots.
+            if (previous != null)
+                await RemoveClearedAssetsAsync(session, ctx, previous.Assets, state, scope);
+            if (req.IncludeAssets)
+                await ApplySelectedAssetsScopedAsync(session, ctx, state, vanillaResetRan ? PresetScope.Full : scope);
+
+            using var frame = CharacterScope.Push(session);
 
             // Refresh renderers in case gender/hair/beard changed
             ctx.Refresh();
             if (!ctx.IsValid) return;
 
-            // 3. Apply morphs (resetting any unspecified head morphs cleanly on Preset Load)
-            Plugin.Morphs.ScanTarget(ctx, force: true, snapshotAllAsVanilla: isPresetLoad);
-            Plugin.Morphs.ApplyAll(ctx, state, resetUnspecified: isPresetLoad);
+            // 3. Apply morphs (only snapshot current weights as vanilla when Step 1 actually reset vanilla preset;
+            //    on NPCs Step 1 is skipped so snapshotting here would bake the previous preset's morphs as "vanilla"!)
+            Plugin.Morphs.ScanTarget(ctx, force: true, snapshotAllAsVanilla: vanillaResetRan);
+            if (previous != null)
+                ResetDroppedMorphs(ctx, previous.Morphs, state.Morphs);
+            // A Body load must not snap the (unsaved, live) face blendshapes back to the vanilla snapshot.
+            Plugin.Morphs.ApplyAll(ctx, state, resetUnspecified: req.IsPresetLoad && scope != PresetScope.Body);
             Plugin.Bones.ApplyBodyFatBlendshape(ctx, state.BodyFat);
 
             // 4. Apply custom colors, overlays, head sculpts, and bone/height/fat proportions
+            if (previous != null)
+            {
+                GeneralUndoHistory.RevertDisabledColors(ctx, previous.Colors, state.Colors);
+                if (scope != PresetScope.Body && previous.Colors != null && state.Colors != null)
+                {
+                    if (previous.Colors.EyeColorEnabled && !state.Colors.EyeColorEnabled)
+                        Plugin.Colors.RevertEyeColor(ctx);
+                    Plugin.Colors.ApplyEyeShaderParams(ctx, state.Colors, forceApply: true);
+                }
+            }
             Plugin.Colors.ApplyAll(ctx, state.Colors);
+            if (req.IsPresetLoad && ctx.IsCharacterCreator)
+            {
+                if (scope != PresetScope.Body) TattooSlots.SyncCreatorIndex(ctx, state, isFace: true);
+                if (scope != PresetScope.Face) TattooSlots.SyncCreatorIndex(ctx, state, isFace: false);
+            }
             Plugin.Overlays.ApplyAll(ctx, state);
             Plugin.Sculpt.ApplyStateToTarget(ctx, state);
 
@@ -485,9 +593,12 @@ public sealed class HeroApplier
 
             var head = ctx.FindHeadRenderer();
             string headName = head?.rendererData.mesh != null ? head.rendererData.mesh.Name : "none";
-            Plugin.Log.LogInfo($"[HeroApplier] Applied profile (creator={ctx.IsCharacterCreator}, tpp={Hero.TppActive}, renderers={ctx.Renderers.Length}, head='{headName}', gpuCached={Engines.KandraGpu.CachedMeshCount}).");
+            string scopeTag = req.IsPresetLoad ? $", preset={scope}" : "";
+            Plugin.Log.LogInfo(ctx.IsNpc
+                ? $"[HeroApplier] Applied profile to NPC '{ctx.DisplayName}' (renderers={ctx.Renderers.Length}, head='{headName}'{scopeTag}, gpuCached={Engines.KandraGpu.CachedMeshCount})."
+                : $"[HeroApplier] Applied profile (creator={ctx.IsCharacterCreator}, tpp={Hero.TppActive}, renderers={ctx.Renderers.Length}, head='{headName}'{scopeTag}, gpuCached={Engines.KandraGpu.CachedMeshCount}).");
 
-            if (isPresetLoad)
+            if (req.IsPresetLoad)
                 Plugin.NativeUI.OnPresetLoadFinished();
         }
         catch (Exception ex)
@@ -497,27 +608,127 @@ public sealed class HeroApplier
         finally
         {
             _applying = false;
-            if (_queuedApply.HasValue)
+            var next = _queuedApply;
+            _queuedApply = null;
+            if (next != null)
             {
-                var next = _queuedApply;
-                _queuedApply = default;
-                ApplyAllAsync(next.Ctx, next.State, next.IncludeAssets, next.IsPresetLoad).Forget();
+                using (CharacterScope.Push(next.Session))
+                    RunApplyAsync(next).Forget();
             }
         }
     }
 
-    private static async UniTask ApplyVanillaSelectionsAsync(CharacterCreator cc, VanillaCreatorSelection v)
+    /// <summary>Blendshape keys the previous state overrode but the new one no longer has go back to their vanilla weight.</summary>
+    private static void ResetDroppedMorphs(TargetContext ctx, Dictionary<string, float> before, Dictionary<string, float> after)
+    {
+        if (before == null || before.Count == 0) return;
+        foreach (var key in before.Keys)
+        {
+            if (after != null && after.ContainsKey(key)) continue;
+            Plugin.Morphs.ApplySingle(ctx, key, Plugin.Morphs.GetDefaultWeight(key));
+        }
+    }
+
+    /// <summary>
+    /// Custom asset slots that were set before this load and are empty now: remove the custom part and restore the
+    /// vanilla one, so switching to a simpler preset never leaves a stale hair / skin / tattoo behind. Only the slots
+    /// <paramref name="scope"/> owns are considered (the other half's slots are unchanged by the merge anyway).
+    /// </summary>
+    private static async UniTask RemoveClearedAssetsAsync(CharacterSession session, TargetContext ctx, AssetSelections before, RaceMenuState state, PresetScope scope)
+    {
+        var after = state?.Assets;
+        if (before == null || after == null) return;
+        foreach (var (prevId, nextId, cat) in AssetSlots(before, after, scope))
+        {
+            if (string.IsNullOrEmpty(prevId) || !string.IsNullOrEmpty(nextId)) continue;
+            UniTask step;
+            using (CharacterScope.Push(session))
+            {
+                if (ctx == null || !ctx.IsValid) return;
+                step = Plugin.Assets.RemoveCustomAsync(ctx, state, cat);
+            }
+            await step;
+        }
+    }
+
+    /// <summary>The custom asset slots <paramref name="scope"/> owns (in the original apply order), paired before / after.</summary>
+    private static IEnumerable<(string before, string after, Engines.CustomAssetCategory cat)> AssetSlots(AssetSelections a, AssetSelections b, PresetScope scope)
+    {
+        bool face = scope != PresetScope.Body;
+        bool body = scope != PresetScope.Face;
+        if (face) yield return (a.HairAssetId, b.HairAssetId, Engines.CustomAssetCategory.Hair);
+        if (face) yield return (a.BeardAssetId, b.BeardAssetId, Engines.CustomAssetCategory.Beard);
+        if (face) yield return (a.EyeTextureId, b.EyeTextureId, Engines.CustomAssetCategory.Eyes);
+        if (face) yield return (a.EyebrowAssetId, b.EyebrowAssetId, Engines.CustomAssetCategory.Eyebrows);
+        if (face) yield return (a.FaceSkinAssetId, b.FaceSkinAssetId, Engines.CustomAssetCategory.FaceSkin);
+        if (body) yield return (a.BodySkinAssetId, b.BodySkinAssetId, Engines.CustomAssetCategory.BodySkin);
+        if (face) yield return (a.FaceTattooAssetId, b.FaceTattooAssetId, Engines.CustomAssetCategory.FaceTattoo);
+        if (body) yield return (a.BodyTattooAssetId, b.BodyTattooAssetId, Engines.CustomAssetCategory.BodyTattoo);
+    }
+
+    /// <summary>
+    /// Body-only vanilla restore: body normals, skin tone, body tattoo + its color through the creator's own setters.
+    /// Each setter refreshes just its own feature, so the head, hair, beard, eyes and face shapes are never re-spawned.
+    /// </summary>
+    private static async UniTask ApplyVanillaBodySelectionsAsync(CharacterCreator cc, VanillaCreatorSelection v)
+    {
+        var host = Plugin.NativeUI;
+        try
+        {
+            var tpl = cc?.Template;
+            if (tpl == null || v == null) return;
+            _fChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
+
+            float waitStart = Time.unscaledTime;
+            while (IsCreatorBusy(cc) && Time.unscaledTime - waitStart < 3f)
+                await UniTask.Yield();
+            if (IsCreatorBusy(cc))
+            {
+                Plugin.Log.LogWarning("[HeroApplier] Skipped vanilla body selections because CharacterCreator stayed busy for 3s.");
+                return;
+            }
+
+            static int ClampIdx(int saved, int count) => count <= 0 ? 0 : Mathf.Clamp(saved, 0, count - 1);
+
+            // Suppress our own SetXxxIndex prefixes (they would treat this as a user pick and drop custom parts).
+            if (host != null) host.SuppressNextPresetRefresh = true;
+            if (v.BodyNormals >= 0) cc.SetBodyNormalsIndex(ClampIdx(v.BodyNormals, tpl.BodyNormalsCount));
+            if (v.SkinColor >= 0) cc.SetSkinColorIndex(ClampIdx(v.SkinColor, tpl.SkinColorsCount));
+            if (v.BodyTattoo >= 0) cc.SetBodyTattooIndex(ClampIdx(v.BodyTattoo, tpl.BodyTattooCount));
+            if (v.BodyTattooColor >= 0) cc.SetBodyTattooColorIndex(ClampIdx(v.BodyTattooColor, tpl.TattooColorsCount));
+            if (host != null) host.SuppressNextPresetRefresh = false;
+
+            await UniTask.Yield();
+            Plugin.Log.LogInfo($"[HeroApplier] Restored vanilla body selections (Normals={cc.GetBodyNormalsIndex()}, Skin={cc.GetSkinColorIndex()}, BodyTattoo={cc.GetBodyTattooIndex()}/{cc.GetBodyTattooColorIndex()}).");
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[HeroApplier] ApplyVanillaBodySelectionsAsync failed: {ex.Message}");
+        }
+        finally
+        {
+            if (host != null) host.SuppressNextPresetRefresh = false;
+        }
+    }
+
+    /// <summary>
+    /// Restores every vanilla creator index through one RefreshPreset(). <paramref name="keepLiveGender"/> (Face loads,
+    /// and always for NPCs) keeps the current gender; <paramref name="dropNpcBodySkin"/> (Full loads only) drops an NPC's
+    /// own body skin so the loaded face skin matches the hero body skin. Returns true when the refresh actually ran.
+    /// </summary>
+    private static async UniTask<bool> ApplyVanillaSelectionsAsync(CharacterCreator cc, VanillaCreatorSelection v,
+        bool keepLiveGender = false, bool dropNpcBodySkin = true)
     {
         try
         {
             var tpl = cc.Template;
-            if (tpl == null) return;
+            if (tpl == null) return false;
 
             _fPresetData ??= RuntimeCompat.Field(typeof(CharacterCreator), "_presetData");
             _fPresetIndex ??= RuntimeCompat.Field(typeof(CharacterCreator), "_presetIndex");
             _fChangingLock ??= RuntimeCompat.Field(typeof(CharacterCreator), "_changingLock");
             _mRefreshPreset ??= AccessTools.Method(typeof(CharacterCreator), "RefreshPreset");
-            if (_fPresetData == null || _mRefreshPreset == null) return;
+            if (_fPresetData == null || _mRefreshPreset == null) return false;
 
             // Wait briefly if CharacterCreator is mid-transition
             float waitStart = Time.unscaledTime;
@@ -526,10 +737,18 @@ public sealed class HeroApplier
             if (IsCreatorBusy(cc))
             {
                 Plugin.Log.LogWarning("[HeroApplier] Skipped vanilla preset refresh because CharacterCreator stayed busy for 3s.");
-                return;
+                return false;
             }
 
-            int genderIdx = Mathf.Clamp(v.Gender >= 0 ? v.Gender : cc.GetGenderIndex(), 0, 1);
+            // Keep NPC gender fixed inside the CharacterCreator studio (an NPC's in-world skeleton/prefab cannot swap genders),
+            // and drop any old NPC BodySkin so the loaded preset's FaceSkin matches the default Hero body skin cleanly!
+            bool isNpcCreator = Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(cc);
+            if (isNpcCreator && dropNpcBodySkin && cc.DisplayFeatures != null && cc.DisplayFeatures.BodySkin != null)
+                cc.DisplayFeatures.BodySkin = null;
+            bool lockGender = isNpcCreator || keepLiveGender;
+            int genderIdx = lockGender
+                ? cc.GetGenderIndex()
+                : Mathf.Clamp(v.Gender >= 0 ? v.Gender : cc.GetGenderIndex(), 0, 1);
             Gender g = CharacterCreatorTemplate.GenderOfIndex(genderIdx);
 
             static int ClampIdx(int saved, int fallback, int count)
@@ -575,11 +794,13 @@ public sealed class HeroApplier
 
             Plugin.NativeUI.SuppressNextPresetRefresh = false;
             Plugin.Log.LogInfo($"[HeroApplier] Restored vanilla preset selections (Gender={g}, Head={data.headShape}, Hair={data.hair}, Skin={data.skinColor}).");
+            return true;
         }
         catch (Exception ex)
         {
             Plugin.NativeUI.SuppressNextPresetRefresh = false;
             Plugin.Log.LogWarning($"[HeroApplier] ApplyVanillaSelectionsAsync failed: {ex.Message}");
+            return false;
         }
     }
 
@@ -591,8 +812,31 @@ public sealed class HeroApplier
         return locked || loading;
     }
 
-    private static UniTask ApplySelectedAssetsAsync(TargetContext ctx, RaceMenuState state)
-        => Plugin.Assets.ApplySelectedAsync(ctx, state);
+    private static async UniTask ApplySelectedAssetsScopedAsync(CharacterSession session, TargetContext ctx, RaceMenuState state,
+        PresetScope scope = PresetScope.Full)
+    {
+        var a = state?.Assets;
+        if (a == null || ctx == null || !ctx.IsValid) return;
+        // Re-push session before each step so post-await continuations never leak onto HeroSession if the editor closed
+        foreach (var (_, id, cat) in AssetSlots(a, a, scope))
+        {
+            if (string.IsNullOrEmpty(id)) continue;
+            UniTask step;
+            using (CharacterScope.Push(session))
+            {
+                if (!ctx.IsValid) return;
+                var entry = Plugin.Assets.FindById(id);
+                if (entry != null)
+                    step = Plugin.Assets.ApplyAssetAsync(ctx, state, entry);
+                else if (Engines.CustomAssetRegistry.IsCustomId(id) &&
+                         (cat == Engines.CustomAssetCategory.Hair || cat == Engines.CustomAssetCategory.Beard))
+                    step = Plugin.Assets.RemoveCustomAsync(ctx, state, cat);
+                else
+                    step = UniTask.CompletedTask;
+            }
+            await step;
+        }
+    }
 
     /// <summary>
     /// Applies the active RaceMenu profile onto an Inventory / Character Sheet / Transmog HeroRendererBase preview.
@@ -627,6 +871,9 @@ public sealed class HeroApplier
             if (previewFeatures.HasBeenDiscarded) return;
             ctx = TargetContext.FromBodyFeatures(previewFeatures);
             if (ctx == null || !ctx.IsValid) return;
+
+            using var heroFrame = CharacterScope.Hero(); // previews always show the hero
+            state = Plugin.HeroState ?? state;
 
             // 1. Per-instance CPU/material overrides (morph weights, body fat, bone rig, custom assets, colors, overlays)
             Plugin.Morphs.ApplyAllToRoot(ctx.RootObject, state);
@@ -668,7 +915,7 @@ public sealed class HeroApplier
         }
     }
 
-    private static bool HasActiveFaceMorphs(RaceMenuState state)
+    public static bool HasActiveFaceMorphs(RaceMenuState state)
     {
         if (state?.FaceMorphs == null || state.FaceMorphs.Count == 0) return false;
         foreach (var kv in state.FaceMorphs)
@@ -679,7 +926,7 @@ public sealed class HeroApplier
         return false;
     }
 
-    private static bool HasActiveBodyMorphs(RaceMenuState state)
+    public static bool HasActiveBodyMorphs(RaceMenuState state)
     {
         if (state == null) return false;
         if (Mathf.Abs(state.DeltoidSize - 1f) > 0.002f ||
@@ -698,6 +945,7 @@ public sealed class HeroApplier
     /// <summary>Writes only latest.json (never overwrites any save slot's co-save before the player actually saves).</summary>
     public void SaveLatestToCoSave()
     {
-        Plugin.CoSave.SaveLatestOnly(Plugin.ActiveState);
+        // latest.json is the HERO's profile (also when a preset is loaded onto an NPC in the NPC Editor)
+        Plugin.CoSave.SaveLatestOnly(Plugin.HeroState);
     }
 }

@@ -47,13 +47,18 @@ public sealed class NativeRaceMenuHost
     public bool IsBrushPickerOpen => _brushPickerOpen;
     public bool SuppressNextPresetRefresh { get; set; }
     public bool IsVanillaFaceResetting { get; set; }
-    public bool ShouldHideGameCursor => IsAttached && IsActiveSculptMode && !_brushPickerOpen && !ViewportCam.IsZBrushNavigating && _appHasFocus &&
+    public bool ShouldHideGameCursor => IsAttached && IsActiveSculptMode && !_brushPickerOpen && !IsCameraNavigating && _appHasFocus &&
                                         !MiddleMouseAutoScroll.IsScrolling;
+
+    public bool IsCameraNavigating => ViewportCam.IsZBrushNavigating;
+    public bool IsResizingBrush => ViewportCam.IsResizingBrush;
+    public Vector2 BrushResizeAnchorScreen => ViewportCam.BrushResizeAnchorScreen;
     public NativeColorPopover ColorPopover { get; } = new NativeColorPopover();
     public GeneralUndoHistory GeneralUndo { get; } = new GeneralUndoHistory();
     public ViewportCameraController ViewportCam { get; } = new ViewportCameraController();
     private readonly MiddleMouseAutoScroll _menuAutoScroll = new MiddleMouseAutoScroll();
-    public RectTransform LeftColumnAnchor => _customContentHost != null && _customContentHost.gameObject.activeInHierarchy
+    public RectTransform LeftColumnAnchor =>
+        _customContentHost != null && _customContentHost.gameObject.activeInHierarchy
         ? _customContentHost
         : (_creatorView != null ? RuntimeCompat.As<RectTransform>(_creatorView.ContentHost) : null);
 
@@ -166,6 +171,9 @@ public sealed class NativeRaceMenuHost
         if (_creatorView == view && _overlayRoot != null) return;
 
         Detach(suppressCurrent: false);
+        // Every creator session (hero or NPC studio) starts on tattoo layer slot 1
+        TattooSlots.SetActive(true, 0);
+        TattooSlots.SetActive(false, 0);
 
         try
         {
@@ -177,13 +185,15 @@ public sealed class NativeRaceMenuHost
             NativeIcons.EnsureBuilt();
 
             // Fresh New Game CharacterCreator (_onlyCharacterPanel == false): ALWAYS start with a clean vanilla slate!
-            // (F8 showracemenu sets _onlyCharacterPanel == true and keeps the current Hero's RaceMenu customizations.)
+            // (F8 showracemenu & NPC Editor set _onlyCharacterPanel == true and keep the target's existing customizations.)
             _fOnlyCharacterPanel ??= RuntimeCompat.Field(typeof(CharacterCreator), "_onlyCharacterPanel");
+            bool isNpcCreator = Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(creator);
             bool isMidGameShowRaceMenu = _fOnlyCharacterPanel?.GetValue(creator) is bool onlyPanel && onlyPanel;
-            if (!isMidGameShowRaceMenu)
+            if (!isMidGameShowRaceMenu && !isNpcCreator)
             {
                 Plugin.CoSave.ResetKeys(); // never overwrite any previously loaded save's co-save on New Game
-                Plugin.ActiveState = new RaceMenuState();
+                Plugin.NpcAddon?.OnNewGame(); // per-save NPC edits belong to the previous world (global overrides stay)
+                Plugin.HeroState = new RaceMenuState();
                 Plugin.BodyMorphs.ResetSessionState();
                 Plugin.Sculpt.ResetSessionState();
                 // Restore vanilla GPU vertices of any head/companion mesh the face sliders touched for the previous character
@@ -206,12 +216,15 @@ public sealed class NativeRaceMenuHost
             _overlayRoot = rootRt.gameObject;
 
             BuildCustomContentHost(rootRt);
-            InjectCustomTabButtons();
+            InjectCustomTabButtons(hideNameTab: isNpcCreator);
 
             ColorPopover.Build(rootRt);
             ViewportCam.Attach(_creatorModel, _creatorView, rootRt);
             BuildSculptModeHud(rootRt);
             BuildToast(rootRt);
+
+            if (isNpcCreator)
+                Plugin.NpcAddon.CustomizeCreatorUI(_creatorModel, _creatorView, rootRt);
 
             ActiveCustomTab = CustomCreatorTab.None;
             _activeSculptMode = false;
@@ -224,7 +237,9 @@ public sealed class NativeRaceMenuHost
             if (initialTab != null)
                 OnVanillaTabSpawned(initialTab);
 
-            Plugin.Log.LogInfo("[NativeUI] Attached unified 7-tab RaceMenu Avalon cleanly inside VCharacterCreator.");
+            Plugin.Log.LogInfo(isNpcCreator
+                ? "[NativeUI] Attached RaceMenu Avalon inside VCharacterCreator (NPC Editor mode)."
+                : "[NativeUI] Attached unified 7-tab RaceMenu Avalon cleanly inside VCharacterCreator.");
         }
         catch (Exception ex)
         {
@@ -235,6 +250,7 @@ public sealed class NativeRaceMenuHost
 
     public void Detach(bool suppressCurrent = false)
     {
+        var detachingCreator = _creatorModel;
         if (suppressCurrent && _creatorModel != null)
             _suppressedCreator = _creatorModel;
 
@@ -248,6 +264,8 @@ public sealed class NativeRaceMenuHost
         ViewportCam.Detach();
         ColorPopover.Close();
         GeneralUndo.Reset();
+        if (detachingCreator != null)
+            Plugin.NpcAddon?.OnCreatorDetached(detachingCreator);
 
         if (_tabButtonsGroup != null)
         {
@@ -410,7 +428,7 @@ public sealed class NativeRaceMenuHost
     }
 
     /// <summary>Clones Sculpt & Presets buttons into templateBtn.transform.parent right before Name, and hooks ARButton.OnClick on every vanilla button.</summary>
-    private void InjectCustomTabButtons()
+    private void InjectCustomTabButtons(bool hideNameTab = false)
     {
         if (_creatorView?.TabButtonsHost == null) return;
         var vanillaBtns = _creatorView.TabButtonsHost.GetComponentsInChildren<VCCharacterCreatorTabButton>(true);
@@ -428,7 +446,11 @@ public sealed class NativeRaceMenuHost
         {
             var vb = vanillaBtns[i];
             if (vb.Type == CharacterCreatorTabType.Name && vb.transform.parent == _vanillaButtonsParent)
+            {
                 nameIndex = vb.transform.GetSiblingIndex();
+                if (hideNameTab)
+                    vb.gameObject.SetActive(false);
+            }
 
             var arBtn = vb.GetComponentInChildren<ARButton>(true);
             if (arBtn != null)
@@ -952,12 +974,12 @@ public sealed class NativeRaceMenuHost
             _fBodyTattooColor ??= RuntimeCompat.Field(typeof(VCharacterCreatorTattoo), "bodyTattooColor");
 
             var faceTatHost = _fFaceTattooColor?.GetValue(tattooView) as VCCPartHost;
-            ReplacePartHostInline(faceTatHost, "RM_FaceTattooColorReplacement",
-                repRt => _panels.BuildInlineTattooColorControl(repRt, isFace: true, Plugin.Target, this, tattooView));
+            ReplacePartHostInline(faceTatHost, "RM_FaceTattooLayersReplacement",
+                repRt => _panels.BuildInlineTattooLayersControl(repRt, isFace: true, Plugin.Target, this, tattooView));
 
             var bodyTatHost = _fBodyTattooColor?.GetValue(tattooView) as VCCPartHost;
-            ReplacePartHostInline(bodyTatHost, "RM_BodyTattooColorReplacement",
-                repRt => _panels.BuildInlineTattooColorControl(repRt, isFace: false, Plugin.Target, this, tattooView));
+            ReplacePartHostInline(bodyTatHost, "RM_BodyTattooLayersReplacement",
+                repRt => _panels.BuildInlineTattooLayersControl(repRt, isFace: false, Plugin.Target, this, tattooView));
         }
         catch (Exception ex)
         {
@@ -1170,6 +1192,10 @@ public sealed class NativeRaceMenuHost
     {
         if (!IsAttached) return;
         _pendingVanillaSnapshotRefresh = false;
+        // A loaded preset brings its own tattoo slots: start on slot 1 and point the vanilla highlight at it
+        TattooSlots.SetActive(true, 0);
+        TattooSlots.SetActive(false, 0);
+        TattooSlots.SyncCreatorIndices(Plugin.Target, Plugin.ActiveState);
         if (ActiveCustomTab != CustomCreatorTab.None)
             RebuildCustomTabContent(saveScrollFirst: true);
         else if (_activeVanillaTab != null)
@@ -1258,7 +1284,7 @@ public sealed class NativeRaceMenuHost
         bool idle = _ringHoldValid &&
                     !Input.GetMouseButton(0) && !Input.GetMouseButton(1) && !Input.GetMouseButton(2) &&
                     !Input.anyKeyDown && Input.mouseScrollDelta.sqrMagnitude < 1e-6f &&
-                    !ViewportCam.IsResizingBrush && !ViewportCam.IsZBrushNavigating &&
+                    !IsResizingBrush && !IsCameraNavigating &&
                     (cursorScreen - _ringHoldMouse).sqrMagnitude < 0.25f &&
                     (camPos - _ringHoldCamPos).sqrMagnitude < 1e-10f &&
                     Quaternion.Angle(camRot, _ringHoldCamRot) < 0.01f &&
@@ -1871,7 +1897,7 @@ public sealed class NativeRaceMenuHost
             UnityEngine.Cursor.visible = false;
         }
 
-        if (_brushPickerOpen || ViewportCam.IsZBrushNavigating || MiddleMouseAutoScroll.IsScrolling)
+        if (_brushPickerOpen || IsCameraNavigating || MiddleMouseAutoScroll.IsScrolling)
         {
             HideBrushCursorImages();
             if (_brushSizeReadoutRt != null) _brushSizeReadoutRt.gameObject.SetActive(false);
@@ -1880,7 +1906,7 @@ public sealed class NativeRaceMenuHost
 
         if (_brushCursorLayerRt == null) return;
 
-        Vector2 cursorScreen = ViewportCam.IsResizingBrush ? ViewportCam.BrushResizeAnchorScreen : (Vector2)Input.mousePosition;
+        Vector2 cursorScreen = IsResizingBrush ? BrushResizeAnchorScreen : (Vector2)Input.mousePosition;
         if (RectTransformUtility.ScreenPointToLocalPointInRectangle(_brushCursorLayerRt, cursorScreen, CanvasCamera, out Vector2 localPt))
         {
             float radiusPx = sc.ComputeScreenBrushRadiusPx();
@@ -1888,7 +1914,7 @@ public sealed class NativeRaceMenuHost
             float radiusUi = Mathf.Clamp(radiusPx / sf, 8f, 340f);
 
             Color ringCol;
-            if (ViewportCam.IsResizingBrush)
+            if (IsResizingBrush)
                 ringCol = new Color(1f, 0.94f, 0.68f, 1f);
             else if (sc.IsMaskModifierHeld || sc.ActiveBrush == Engines.SculptBrushType.MaskAdd || sc.ActiveBrush == Engines.SculptBrushType.MaskSubtract)
                 ringCol = new Color(0.95f, 0.62f, 0.28f, 0.96f);
@@ -2027,7 +2053,7 @@ public sealed class NativeRaceMenuHost
 
             if (_brushSizeReadoutRt != null)
             {
-                bool showReadout = ViewportCam.IsResizingBrush;
+                bool showReadout = IsResizingBrush;
                 if (_brushSizeReadoutRt.gameObject.activeSelf != showReadout)
                     _brushSizeReadoutRt.gameObject.SetActive(showReadout);
                 if (showReadout)
@@ -2122,9 +2148,16 @@ public sealed class NativeRaceMenuHost
                 Plugin.Bones.RefreshRig(Plugin.Target, force: true);
                 Plugin.Bones.ApplyTransformsToSkeleton();
                 Plugin.BodyMorphs.ApplyAll(Plugin.Target, Plugin.ActiveState);
-                if (!wasPresetChange)
+                if (wasPresetChange)
                 {
-                    // Mid-game F8 showracemenu: restore custom assets, full RaceMenu colors, overlays, sculpts & face sliders onto preview!
+                    // Gender switch keeps the tattoo slots: put their composite on the reloaded body
+                    Plugin.Overlays.ApplyAll(Plugin.Target, Plugin.ActiveState);
+                }
+                else
+                {
+                    // Mid-game F8 showracemenu / NPC Editor: mirror baked NPC visuals if needed, then apply RaceMenu overrides!
+                    if (Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(_creatorModel))
+                        Plugin.NpcAddon.OnStudioPreviewReady(_creatorModel);
                     Plugin.Assets.ApplySelectedAsync(Plugin.Target, Plugin.ActiveState).Forget();
                     Plugin.Colors.ApplyAll(Plugin.Target, Plugin.ActiveState.Colors);
                     Plugin.Overlays.ApplyAll(Plugin.Target, Plugin.ActiveState);
@@ -2165,6 +2198,25 @@ public sealed class NativeRaceMenuHost
 
         if (ColorPopover.IsOpen && Input.GetKeyDown(KeyCode.Escape))
             ColorPopover.Close();
+
+        // Tattoos tab: right-click a numbered layer slot to empty just that slot
+        if (Input.GetMouseButtonDown(1) && !ColorPopover.IsOpen && ActiveCustomTab == CustomCreatorTab.None && _activeVanillaTab != null &&
+            RuntimeCompat.Is<VCharacterCreatorTattoo>(_activeVanillaTab) &&
+            _panels.TryGetTattooSlotAt(Input.mousePosition, CanvasCamera, out bool slotIsFace, out int slotIdx))
+        {
+            var st = Plugin.ActiveState;
+            bool had = TattooSlots.IsOccupied(TattooSlots.Get(st, slotIsFace, slotIdx));
+            TattooSlots.SetActive(slotIsFace, slotIdx);
+            ColorPopover.Close();
+            if (had)
+            {
+                Plugin.Target.Refresh();
+                TattooSlots.ClearSlot(Plugin.Target, st, slotIsFace, slotIdx);
+                ShowToast($"Cleared {(slotIsFace ? "face" : "body")} layer {slotIdx + 1}", 1.4f);
+            }
+            else TattooSlots.SyncCreatorIndex(Plugin.Target, st, slotIsFace);
+            RefreshVanillaExtension(_activeVanillaTab);
+        }
 
         // Separate General Undo/Redo (Ctrl+Z / Ctrl+Shift+Z) outside of Sculpt mode (throttled when idle, instant on mouse release)
         bool undoBlocked = _waitingForPreviewBody || _pendingVanillaSnapshotRefresh || Plugin.Applier.IsApplying ||

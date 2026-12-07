@@ -486,11 +486,28 @@ public sealed class RmCustomMeshFollower : MonoBehaviour
 
     public void MarkConformDirty() => _conformDirty = true;
 
+    // The character (hero or customized NPC) whose bones / face sliders / sculpts this follower must track
+    private CharacterSession _owner;
+    private int _ownerCheckedFrame = -1000;
+
+    private CharacterSession OwnerSession()
+    {
+        if (_owner == null || _owner.Disposed || _frame - _ownerCheckedFrame > 60)
+        {
+            _ownerCheckedFrame = _frame;
+            CharacterSession npc = null;
+            try { npc = Features != null ? Plugin.NpcAddon?.SessionFor(Features) : null; } catch { }
+            _owner = npc ?? Plugin.HeroSession;
+        }
+        return _owner;
+    }
+
     private void LateUpdate()
     {
         try
         {
             if (HeadBone == null) { Destroy(gameObject); return; }
+            using var frame = CharacterScope.Push(OwnerSession());
             DriveTransform();
             _frame++;
             if ((_frame & 7) == 0 || _conformDirty) UpdateVisibility();

@@ -51,6 +51,18 @@ public sealed class ColorOverrideEngine
 
     private readonly Dictionary<int, EyeShaderBaseline> _eyeBaselines = new Dictionary<int, EyeShaderBaseline>();
 
+    private struct HairMaterialBaseline
+    {
+        public Material Mat;
+        public bool HasDiffuseColor, HasDiffuseStrength, HasScalpColor, HasRootColor, HasEndColor, HasHighlightA, HasHighlightB, HasSpecularTint;
+        public Color DiffuseColor, ScalpColor, RootColor, EndColor, HighlightA, HighlightB, SpecularTint;
+        public float DiffuseStrength;
+    }
+
+    private readonly Dictionary<int, HairMaterialBaseline> _hairBaselines = new Dictionary<int, HairMaterialBaseline>();
+    private static System.Reflection.FieldInfo _fHairConfig;
+    private static System.Reflection.FieldInfo _fBeardConfig;
+
     // Hair shader properties (exact IDs from CharacterHairColor)
     private static readonly int HairDiffuseColorId = Shader.PropertyToID("_DiffuseColor");
     private static readonly int HairDiffuseStrengthId = Shader.PropertyToID("_DiffuseStrength");
@@ -880,6 +892,41 @@ public sealed class ColorOverrideEngine
         }
     }
 
+    private void CaptureHairBaseline(Material mat)
+    {
+        if (mat == null) return;
+        int id = mat.GetInstanceID();
+        if (_hairBaselines.ContainsKey(id)) return;
+        if (_hairBaselines.Count > 64)
+        {
+            var dead = new List<int>();
+            foreach (var kv in _hairBaselines)
+                if (kv.Value.Mat == null) dead.Add(kv.Key);
+            foreach (int k in dead) _hairBaselines.Remove(k);
+        }
+        var b = new HairMaterialBaseline
+        {
+            Mat = mat,
+            HasDiffuseColor = mat.HasProperty(HairDiffuseColorId),
+            HasDiffuseStrength = mat.HasProperty(HairDiffuseStrengthId),
+            HasScalpColor = mat.HasProperty(HairScalpColorId),
+            HasRootColor = mat.HasProperty(HairRootColorId),
+            HasEndColor = mat.HasProperty(HairEndColorId),
+            HasHighlightA = mat.HasProperty(HairHighlightAColorId),
+            HasHighlightB = mat.HasProperty(HairHighlightBColorId),
+            HasSpecularTint = mat.HasProperty(HairSpecularTintId)
+        };
+        if (b.HasDiffuseColor) b.DiffuseColor = mat.GetColor(HairDiffuseColorId);
+        if (b.HasDiffuseStrength) b.DiffuseStrength = mat.GetFloat(HairDiffuseStrengthId);
+        if (b.HasScalpColor) b.ScalpColor = mat.GetColor(HairScalpColorId);
+        if (b.HasRootColor) b.RootColor = mat.GetColor(HairRootColorId);
+        if (b.HasEndColor) b.EndColor = mat.GetColor(HairEndColorId);
+        if (b.HasHighlightA) b.HighlightA = mat.GetColor(HairHighlightAColorId);
+        if (b.HasHighlightB) b.HighlightB = mat.GetColor(HairHighlightBColorId);
+        if (b.HasSpecularTint) b.SpecularTint = mat.GetColor(HairSpecularTintId);
+        _hairBaselines[id] = b;
+    }
+
     public void ApplyHairOrBeardColor(TargetContext ctx, HairColorOverride cfg, bool isBeard)
     {
         if (ctx == null || !ctx.IsValid || cfg == null) return;
@@ -894,15 +941,83 @@ public sealed class ColorOverrideEngine
             kr.EnsureInitialized();
             var mats = kr.rendererData.RenderingMaterials;
             if (mats == null) continue;
-            foreach (var mat in mats)
+            var refCounts = kr.rendererData.materialsInstancesRefCount;
+            for (int i = 0; i < mats.Length; i++)
             {
+                // Always instance before writing so NPCs whose HairController never called SetHairColor never mutate shared hair assets
+                if (refCounts != null && i < refCounts.Length && refCounts[i] == 0)
+                    kr.UseInstancedMaterial(i);
+                var mat = kr.rendererData.RenderingMaterials[i];
                 if (mat == null) continue;
+                CaptureHairBaseline(mat);
                 ApplyHairPropertiesToMaterial(mat, cfg);
             }
         }
 
         // Custom .obj / .bundle hairs & beards (their own per-instance materials; never Renderer.materials, which leaks copies)
         Plugin.Assets?.ApplyHairOverrideToCustom(ctx, cfg, isBeard);
+    }
+
+    /// <summary>
+    /// Restores vanilla hair or beard colour on BOTH the Character Creator Hero and in-world NPCs (via BodyFeatures'
+    /// stored HairConfig when present, or the captured pre-edit material baseline for bespoke NPC hair materials).
+    /// </summary>
+    public void RevertHairOrBeardColor(TargetContext ctx, bool isBeard)
+    {
+        if (ctx == null || !ctx.IsValid) return;
+
+        var cc = ctx.ActiveCreator;
+        var tpl = TargetContext.GetTemplate();
+        if (cc != null && tpl != null && ctx.Features != null)
+        {
+            int idx = isBeard ? cc.GetBeardColorIndex() : cc.GetHairColorIndex();
+            if (idx >= 0 && idx < tpl.HairColorsCount)
+            {
+                var cfg = RuntimeCompat.HairColorAt(tpl, idx).config;
+                if (isBeard) ctx.Features.ChangeBeardColor(cfg);
+                else ctx.Features.ChangeHairColor(cfg);
+                return;
+            }
+        }
+
+        if (ctx.Features != null)
+        {
+            try
+            {
+                _fHairConfig ??= RuntimeCompat.Field(typeof(BodyFeatures), "_hairConfig");
+                _fBeardConfig ??= RuntimeCompat.Field(typeof(BodyFeatures), "_beardConfig");
+                var cfg = (isBeard ? _fBeardConfig : _fHairConfig)?.GetValue(ctx.Features) as HairConfig;
+                if (cfg != null)
+                {
+                    if (isBeard) ctx.Features.ChangeBeardColor(cfg);
+                    else ctx.Features.ChangeHairColor(cfg);
+                    return;
+                }
+            }
+            catch { }
+        }
+
+        // Fallback for bespoke NPCs whose hair material has no HairConfig: restore the captured vanilla shader baseline
+        if (ctx.RootObject == null) return;
+        foreach (var hc in ctx.RootObject.GetComponentsInChildren<HairController>(true))
+        {
+            if (hc == null || hc.IsBeard != isBeard) continue;
+            var kr = hc.GetComponentInChildren<KandraRenderer>(true);
+            var mats = kr?.rendererData.RenderingMaterials;
+            if (mats == null) continue;
+            foreach (var mat in mats)
+            {
+                if (mat == null || !_hairBaselines.TryGetValue(mat.GetInstanceID(), out var b)) continue;
+                if (b.HasDiffuseColor) mat.SetColor(HairDiffuseColorId, b.DiffuseColor);
+                if (b.HasDiffuseStrength) mat.SetFloat(HairDiffuseStrengthId, b.DiffuseStrength);
+                if (b.HasScalpColor) mat.SetColor(HairScalpColorId, b.ScalpColor);
+                if (b.HasRootColor) mat.SetColor(HairRootColorId, b.RootColor);
+                if (b.HasEndColor) mat.SetColor(HairEndColorId, b.EndColor);
+                if (b.HasHighlightA) mat.SetColor(HairHighlightAColorId, b.HighlightA);
+                if (b.HasHighlightB) mat.SetColor(HairHighlightBColorId, b.HighlightB);
+                if (b.HasSpecularTint) mat.SetColor(HairSpecularTintId, b.SpecularTint);
+            }
+        }
     }
 
     private static readonly int LitBaseColorMapId = Shader.PropertyToID("_BaseColorMap");
@@ -961,6 +1076,9 @@ public sealed class ColorOverrideEngine
         // Overlay layers (OverlayEngine) may own ink channels A / B on this zone: never blank them
         bool isFaceZone = (markerType & (RendererMarkerMaterialType.Face | RendererMarkerMaterialType.Head)) != 0;
         var ov = Plugin.Overlays;
+        // The Tattoo & Overlay slots own this zone's whole ink setup (each slot has its own colour): legacy single-tattoo
+        // colour overrides never touch it.
+        if (ov != null && ov.IsZoneActive(isFaceZone)) return false;
         bool ownA = ov != null && ov.OwnsChannel(isFaceZone, 0), ownB = ov != null && ov.OwnsChannel(isFaceZone, 1), ownD = ov != null && ov.OwnsChannel(isFaceZone, 3);
         bool ownC = ov != null && ov.OwnsChannel(isFaceZone, 2); // overlays use Blue only while no tattoo is worn
         Color transparent = new Color(0f, 0f, 0f, 0f);

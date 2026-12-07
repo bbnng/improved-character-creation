@@ -23,8 +23,9 @@ namespace RacemenuAvalon.Engines;
 /// cached per KandraMesh. When Kandra (re-)registers a mesh (hero spawn after a load, inventory / character preview
 /// HeroRenderer, LOD or gear swaps) it re-uploads the vanilla vertices from disk; the MeshManager.RegisterMesh
 /// postfix immediately re-uploads our cached vertices in the SAME call, so customizations never pop in late.
-/// The cache is bound to the RaceMenuState instance it was built from and is dropped as soon as the active state
-/// object is replaced (game load / new game), so a stale character can never leak onto another save.
+/// Every entry is tagged with the character (<see cref="CharacterSession.Key"/>) whose engines uploaded it: replacing one
+/// character's profile (preset / co-save / reset) drops only that character's entries (<see cref="ForgetOwner"/>), so editing
+/// an NPC never invalidates the hero's (or another NPC's) cached vertices. Save load / New Game clear everything.
 /// Only private per-renderer copies made by <see cref="MeshIsolation"/> are ever written: a KandraMesh asset is one GPU
 /// vertex region shared by every renderer (NPCs included) that uses it, so writes to shared meshes are dropped.
 /// </summary>
@@ -33,6 +34,7 @@ public static class KandraGpu
     private sealed class CachedVerts
     {
         public KandraMesh Mesh;
+        public string Owner;
         public string MeshName;
         public int VertCount;
         public VertArray Data;
@@ -75,7 +77,6 @@ public static class KandraGpu
     // never misses a lookup and per-frame Tick() does zero managed-to-native Equals calls.
     private static readonly Dictionary<int, CachedVerts> Cache = new Dictionary<int, CachedVerts>();
     private static readonly List<int> _staleIds = new List<int>(4);
-    private static RaceMenuState _cacheOwner;
     private static FieldInfo _origVertsBufferField;
 
     public static int CachedMeshCount => Cache.Count;
@@ -83,24 +84,34 @@ public static class KandraGpu
     public static bool IsCached(KandraMesh mesh)
     {
         if (mesh == null) return false;
-        ValidateOwner();
         return Cache.ContainsKey(mesh.GetInstanceID());
     }
 
-    private static void ValidateOwner()
-    {
-        var cur = Plugin.ActiveState;
-        if (!ReferenceEquals(_cacheOwner, cur))
-        {
-            Cache.Clear();
-            _cacheOwner = cur;
-        }
-    }
-
+    /// <summary>Drops every cached entry (save load / New Game: no character of the previous world may survive).</summary>
     public static void ClearCache()
     {
         Cache.Clear();
-        _cacheOwner = Plugin.ActiveState;
+    }
+
+    /// <summary>Drops the cached vertices uploaded for one character (its profile was replaced or it was reset to vanilla).</summary>
+    public static void ForgetOwner(string owner)
+    {
+        if (string.IsNullOrEmpty(owner) || Cache.Count == 0) return;
+        var drop = new List<int>();
+        foreach (var kv in Cache)
+            if (string.Equals(kv.Value.Owner, owner, StringComparison.Ordinal))
+                drop.Add(kv.Key);
+        for (int i = 0; i < drop.Count; i++)
+            Cache.Remove(drop[i]);
+    }
+
+    /// <summary>Number of cached meshes uploaded for <paramref name="owner"/>.</summary>
+    public static int CountFor(string owner)
+    {
+        int n = 0;
+        foreach (var kv in Cache)
+            if (string.Equals(kv.Value.Owner, owner, StringComparison.Ordinal)) n++;
+        return n;
     }
 
     public static void Forget(KandraMesh mesh)
@@ -141,8 +152,7 @@ public static class KandraGpu
                 Plugin.Log.LogInfo($"[{logTag}] Skipped GPU write to shared mesh '{mesh.Name}' (not isolated).");
             return;
         }
-        ValidateOwner();
-
+        string owner = CharacterScope.Current?.Key ?? CharacterSession.HeroKey;
         int id = mesh.GetInstanceID();
         CachedVerts entry = null;
         VertArray packed;
@@ -153,6 +163,7 @@ public static class KandraGpu
                 entry = new CachedVerts
                 {
                     Mesh = mesh,
+                    Owner = owner,
                     MeshName = mesh.Name ?? mesh.name ?? "",
                     VertCount = vertCount,
                     Data = NewVerts(vertCount)
@@ -162,6 +173,7 @@ public static class KandraGpu
             else
             {
                 entry.Mesh = mesh;
+                entry.Owner = owner;
             }
             entry.UploadedToGpu = false;
             packed = entry.Data;
@@ -211,8 +223,6 @@ public static class KandraGpu
     /// </summary>
     public static void Tick()
     {
-        if (Cache.Count == 0) return;
-        ValidateOwner();
         if (Cache.Count == 0) return;
 
         var mgr = KandraRendererManager.Instance;
@@ -283,7 +293,6 @@ public static class KandraGpu
     internal static void OnMeshRegistered(KandraMesh mesh, bool wasResident)
     {
         if (wasResident || mesh == null || Cache.Count == 0) return;
-        ValidateOwner();
         int id = mesh.GetInstanceID();
         if (!Cache.TryGetValue(id, out var entry) || entry.Data == null) return;
         if (entry.VertCount != mesh.vertexCount)
