@@ -64,6 +64,9 @@ public static class MeshIsolation
         public bool Reverting;     // swapping the renderer BACK to its shared Source mesh (Release)
         public bool DisabledByUs;
         public bool Refused;
+        public bool CapacityRefused;  // refused only because a Kandra pool was too full: may be retried later
+        public float RefusedTime;
+        public int RefusedEpoch;      // ReleaseEpoch at refusal time
         public int PendingSinceFrame;
         public bool LoggedSlow;
     }
@@ -90,15 +93,48 @@ public static class MeshIsolation
 
     private const int SweepIntervalFrames = 30;
     private const float ReserveFraction = 0.10f; // always leave this much of each Kandra pool to the rest of the world
-    // NPC copies (NPC Editor) are a luxury: they must never compete with the hero or starve the world, so they need a much
-    // larger free margin in every pool (bind poses: 2500 entries, blend-shape deltas: ~2.75M shared by the whole world).
-    public const float NpcReserveFraction = 0.30f;
+    // NPC copies (NPC Editor) are a luxury: they must never compete with the hero or starve the world, so they keep a larger
+    // free margin than the hero. The tiny bind-pose pool (2500 entries) keeps 30%; the big vertex / index / blend-shape
+    // pools keep 15%. (30% everywhere refused a single in-world female head - 38 shapes x 8447 verts = 320,986 deltas - with
+    // 880k of 2.75M blend-shape deltas still free, and would still refuse it after the studio's own copies were released.)
+    public const float NpcReserveFraction = 0.15f;
+    public const float NpcBindPoseReserveFraction = 0.30f;
+    // A capacity refusal is re-checked once a private copy was released (ReleaseEpoch changed) or after this many seconds
+    private const float RefusalRetrySeconds = 10f;
+    private static int _releaseEpoch;
+    private static bool _sweepRequested;
 
     /// <summary>Fired when a deferred isolation finishes (never for one that completed inside the Ensure call).</summary>
     public static event Action<KandraRenderer> IsolationCompleted;
 
     public static int LiveCloneCount => SourceByClone.Count;
     public static int PendingCount => PendingList.Count;
+
+    /// <summary>Incremented every time a private copy is destroyed (its Kandra memory is free again): refused isolations may now fit.</summary>
+    public static int ReleaseEpoch => _releaseEpoch;
+
+    /// <summary>
+    /// Private copies whose renderer is gone or shows another mesh but that are not destroyed yet (their Kandra memory is
+    /// still in use), e.g. right after a Character Creator / NPC studio closed.
+    /// </summary>
+    public static int PendingReleaseCount
+    {
+        get
+        {
+            int n = Orphans.Count;
+            foreach (var kv in ByRenderer)
+            {
+                var e = kv.Value;
+                if (e.Pending || e.CloneId == 0) continue;
+                var r = e.Renderer;
+                if (r == null || r.Destroyed) n++;
+            }
+            return n;
+        }
+    }
+
+    /// <summary>Makes the next <see cref="Tick"/> sweep at once (pick up copies of renderers that were just destroyed).</summary>
+    public static void RequestSweep() => _sweepRequested = true;
 
     /// <summary>True for a mesh created by this class (never shared with NPCs).</summary>
     public static bool IsPrivate(KandraMesh mesh)
@@ -142,19 +178,42 @@ public static class MeshIsolation
     }
 
     /// <summary>
-    /// Isolates the renderers of <paramref name="ctx"/> that need private copies: every renderer for the hero / creator /
-    /// previews, only the groups in <see cref="TargetContext.Isolation"/> for an NPC (with a larger pool reserve).
-    /// Returns true when none of them is still <see cref="State.Pending"/>.
+    /// Isolates only the renderers of <paramref name="ctx"/> that need private copies according to
+    /// <see cref="TargetContext.Isolation"/> (all renderers inside Character Creator; only needed Face / Body groups on
+    /// in-world Hero, Inventory previews, and NPCs). Returns true when none of them is still <see cref="State.Pending"/>.
     /// </summary>
     public static bool EnsureIsolated(TargetContext ctx)
     {
         if (ctx == null) return true;
-        if (!ctx.IsNpc) return EnsureIsolated(ctx.Renderers);
         var list = ctx.GetRenderersToIsolate();
+        if (list.Count == 0) return true;
+        if (!ctx.IsNpc) return EnsureIsolated(list);
         bool ready = true;
+        // The head first: when it cannot get a copy, its companions (body skin carrying the back of the skull, hair, brows,
+        // lashes...) must not get one for face edits either - writing only them would tear the head / neck seam.
+        var head = ctx.FindHeadRenderer();
+        bool headRefused = false;
+        bool headListed = false;
+        if (head != null)
+            for (int i = 0; i < list.Count && !headListed; i++)
+                headListed = RuntimeCompat.Same(list[i], head);
+        if (headListed)
+        {
+            var hs = EnsureIsolated(head, NpcReserveFraction);
+            if (hs == State.Pending) ready = false;
+            headRefused = hs == State.Refused;
+        }
+        bool bodyNeeded = (ctx.Isolation & IsolationNeeds.Body) != 0;
         for (int i = 0; i < list.Count; i++)
         {
-            if (EnsureIsolated(list[i], NpcReserveFraction) == State.Pending)
+            var r = list[i];
+            if (r == null || RuntimeCompat.Same(r, head)) continue;
+            if (headRefused && !bodyNeeded)
+            {
+                if (IsIsolated(r)) Release(r);
+                continue;
+            }
+            if (EnsureIsolated(r, NpcReserveFraction) == State.Pending)
                 ready = false;
         }
         return ready;
@@ -292,7 +351,24 @@ public static class MeshIsolation
             if (e != null)
             {
                 if (e.CloneId != 0 && mid == e.CloneId) return State.Isolated;
-                if (e.Refused && mid == e.TemplateId) return State.Refused;
+                if (e.Refused && mid == e.TemplateId)
+                {
+                    // A pool that was too full may have room now (another copy was released, NPCs streamed out)
+                    float now = Time.unscaledTime;
+                    bool retry = e.CapacityRefused &&
+                                 (e.RefusedEpoch != _releaseEpoch || now - e.RefusedTime >= RefusalRetrySeconds);
+                    if (!retry) return State.Refused;
+                    var mgrR = KandraRendererManager.Instance;
+                    if (mgrR == null || mgrR.MeshManager == null || mgrR.BlendshapesManager == null || mgrR.MeshBroker == null ||
+                        !HasCapacity(mgrR, mesh, reserveFraction, out _))
+                    {
+                        e.RefusedEpoch = _releaseEpoch;
+                        e.RefusedTime = now;
+                        return State.Refused;
+                    }
+                    Plugin.Log.LogInfo($"[MeshIsolation] Kandra memory freed up: retrying a private copy of '{e.MeshName}' on '{renderer.name}'.");
+                    _refusedLogged.Remove(e.MeshName);
+                }
                 // The renderer shows another mesh than the one we isolated (new gear in the same slot): start over
                 Retire(e);
             }
@@ -319,6 +395,9 @@ public static class MeshIsolation
             if (!HasCapacity(mgr, mesh, reserveFraction, out string why))
             {
                 e.Refused = true;
+                e.CapacityRefused = true;
+                e.RefusedTime = Time.unscaledTime;
+                e.RefusedEpoch = _releaseEpoch;
                 if (_refusedLogged.Add(e.MeshName))
                     Plugin.Log.LogWarning($"[MeshIsolation] Not isolating '{e.MeshName}' ({why}); it stays shared and RaceMenu will not reshape it.");
                 return State.Refused;
@@ -357,7 +436,9 @@ public static class MeshIsolation
             }
         }
 
-        if ((ByRenderer.Count == 0 && Orphans.Count == 0) || Time.frameCount < _nextSweepFrame) return;
+        if (ByRenderer.Count == 0 && Orphans.Count == 0) { _sweepRequested = false; return; }
+        if (Time.frameCount < _nextSweepFrame && !_sweepRequested) return;
+        _sweepRequested = false;
         _nextSweepFrame = Time.frameCount + SweepIntervalFrames;
         try { Sweep(); }
         catch (Exception ex) { Plugin.Log.LogWarning($"[MeshIsolation] Sweep failed: {ex.Message}"); }
@@ -672,7 +753,9 @@ public static class MeshIsolation
             why = $"vertex pool {vFree}/{vCap} free, needs {verts}";
             return false;
         }
-        if (!PoolHasSpace(bBk, binds, 1, reserveFraction, out long bFree, out long bCap))
+        // NPC copies keep a larger share of the tiny bind-pose pool (see NpcBindPoseReserveFraction)
+        float bindReserve = reserveFraction >= NpcReserveFraction ? Mathf.Max(reserveFraction, NpcBindPoseReserveFraction) : reserveFraction;
+        if (!PoolHasSpace(bBk, binds, 1, bindReserve, out long bFree, out long bCap))
         {
             why = $"bind-pose pool {bFree}/{bCap} free, needs {binds}";
             return false;
@@ -815,6 +898,7 @@ public static class MeshIsolation
         }
         catch { }
         o.Clone = null;
+        _releaseEpoch++;
         Plugin.Log.LogInfo($"[MeshIsolation] Released private copy of '{o.MeshName}' ({LiveCloneCount} live).");
     }
 }

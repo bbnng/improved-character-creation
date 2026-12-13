@@ -137,11 +137,38 @@ public sealed class BoneTransformEngine
         public Transform Socket;
         public int SocketId;
         public bool Preview;      // socket of the Inventory / Character Sheet preview body, not the world hero
+        public Vector3 BaseLocal; // pristine localPosition before our shift (avoids cumulative float drift)
         public Vector3 Applied;
         public Vector3 Written;
     }
 
-    private readonly List<HeldItemAnchor> _heldAnchors = new List<HeldItemAnchor>(2);
+    // World-space shift+restore by other mods at large map coords (±3000m) has ~0.5mm float32 round-trip error;
+    // a 3mm (1e-5 sqr) tolerance keeps that from falsely triggering runaway socket drift while still respecting real resets.
+    private const float AnchorMatchSqrEps = 1e-5f;
+
+    private readonly List<HeldItemAnchor> _heldAnchors = new List<HeldItemAnchor>(8);
+
+    // Per-frame anchor candidates (Transform + preview flag) and their instance IDs; reused, zero GC.
+    private readonly List<Transform> _anchorCandidates = new List<Transform>(8);
+    private readonly List<bool> _anchorCandidatePreview = new List<bool>(8);
+    private readonly HashSet<int> _liveAnchorIds = new HashSet<int>();
+
+    // Visible Sheath Gear (VSG) compatibility, by Transform name only (no reference to VSG.dll). VSG parents sheathed and
+    // reserve weapons, shields, bows and quivers to 4 ROOT sockets it creates as direct children of HeroBodyData.hips
+    // (MainHand / OffHand hip slots) and HeroBodyData.torso, falling back to spine2 -> spine -> hips (the 2 back bases).
+    // Their offset / reserve child sockets and the items themselves are written by VSG (game back-slot offsets, its
+    // placement sliders, Weapon Placement Preset); we only shift the 4 roots, so VSG's own edits ride along untouched.
+    private static readonly string[] VsgRootSocketNames =
+        { "VSG_MainHandEqSlot", "VSG_OffHandEqSlot", "VSG_BackWeaponEqSlotBase", "VSG_BackEqSlotBase" };
+    private readonly Transform[] _vsgSockets = new Transform[4];
+    private readonly bool[] _vsgFound = new bool[4];
+    private int _vsgBodyId, _vsgHipParentId, _vsgBackParentId;
+    private int _vsgHipChildCount = -1, _vsgBackChildCount = -1;
+
+    // Instance IDs of every Transform that has a skinning bone of the rig somewhere BELOW it (hand, forearm, ...).
+    // Such a Transform is never shifted: Kandra would read the moved bones and the GPU edits would apply a second time.
+    private readonly HashSet<int> _rigAncestorIds = new HashSet<int>();
+    private readonly HashSet<int> _previewRigAncestorIds = new HashSet<int>();
 
     private static AccessTools.FieldRef<RigManager, uint> _refBonesInFlight;
     private static AccessTools.FieldRef<RigManager, JobHandle> _refReadTransform;
@@ -182,6 +209,7 @@ public sealed class BoneTransformEngine
         _availableBones.Clear();
         _boneNameToIndex.Clear();
         _boneIndexByInstanceId.Clear();
+        _rigAncestorIds.Clear();
         _preparedFrame = -1;
         _preparedRig = null;
 
@@ -205,6 +233,7 @@ public sealed class BoneTransformEngine
             int id = t.GetInstanceID();
             if (!_boneIndexByInstanceId.ContainsKey(id)) _boneIndexByInstanceId[id] = i;
         }
+        CollectRigAncestorIds(rigBones, _rigAncestorIds);
 
         _availableBones.Sort(StringComparer.OrdinalIgnoreCase);
         Plugin.Log.LogInfo($"[Bones] Bound rig ({count} bones, hasBreast={_hasBreastBones}, fwdSign={_forwardSign:+0;-0}).");
@@ -236,12 +265,14 @@ public sealed class BoneTransformEngine
         _previewRig = null;
         _previewBoneMeta = Array.Empty<BoneMeta>();
         _previewBoneIndexByInstanceId.Clear();
+        _previewRigAncestorIds.Clear();
         _previewAnchorFrame = -1;
     }
 
     private void BuildPreviewBoneLookup()
     {
         _previewBoneIndexByInstanceId.Clear();
+        _previewRigAncestorIds.Clear();
         _previewAnchorFrame = -1;
         var bones = _previewRig != null ? _previewRig.bones : null;
         if (bones == null) return;
@@ -250,6 +281,24 @@ public sealed class BoneTransformEngine
             if (bones[i] == null) continue;
             int id = bones[i].GetInstanceID();
             if (!_previewBoneIndexByInstanceId.ContainsKey(id)) _previewBoneIndexByInstanceId[id] = i;
+        }
+        CollectRigAncestorIds(bones, _previewRigAncestorIds);
+    }
+
+    /// <summary>Instance IDs of every strict ancestor of a skinning bone (see <see cref="_rigAncestorIds"/>).</summary>
+    private static void CollectRigAncestorIds(Transform[] bones, HashSet<int> into)
+    {
+        into.Clear();
+        if (bones == null) return;
+        for (int i = 0; i < bones.Length; i++)
+        {
+            var t = bones[i];
+            if (t == null) continue;
+            int guard = 0;
+            for (var p = t.parent; p != null && guard++ < 256; p = p.parent)
+            {
+                if (!into.Add(p.GetInstanceID())) break; // the rest of this chain is already recorded
+            }
         }
     }
 
@@ -1377,15 +1426,21 @@ public sealed class BoneTransformEngine
     }
 
     /// <summary>
-    /// Keeps the hero's weapon sockets (HeroBodyData.mainHand / offHand) in the hand the player sees. Runs in
-    /// RigManager.CollectBoneMatrices' prefix: after animation, before Kandra reads the bones (so a Kandra-skinned bow under
-    /// the socket follows in the same frame) and before the Drake weapon render entities are synced from their Transforms.
-    /// Only the socket's POSITION moves (by exactly how far RaceMenu's bone edits move the skinned hand point it sits on);
-    /// rotation and scale are untouched, so weapons keep their size. Releases the shift as soon as nothing moves the hand.
+    /// Keeps the hero's weapon sockets (HeroBodyData.mainHand / offHand) in the hand the player sees, and the spell VFX
+    /// attached to the wrist sockets (HeroBodyData.mainHandWrist / offHandWrist = the RightWrist / LeftWrist skinning
+    /// bones) on the wrist the player sees, plus Visible Sheath Gear's hip / back sockets when that mod is installed (TPP
+    /// sheathed shields, bows, quivers and weapons). Runs in RigManager.CollectBoneMatrices' prefix: after animation, before Kandra
+    /// reads the bones (so a Kandra-skinned bow under the socket follows in the same frame) and before the Drake weapon
+    /// render entities are synced from their Transforms. Only POSITIONS move (by exactly how far RaceMenu's bone edits move
+    /// the skinned point the attachment sits on); rotation and scale are untouched, so weapons keep their size. Every
+    /// shift is released as soon as nothing moves that point (all sliders at default = 100% vanilla Transforms).
     /// </summary>
     public void UpdateHeldItemAnchors()
     {
-        Transform main = null, off = null, pvMain = null, pvOff = null;
+        _anchorCandidates.Clear();
+        _anchorCandidatePreview.Clear();
+        _liveAnchorIds.Clear();
+
         try
         {
             if (HasActiveOverrides && _cachedRig != null && _cachedRig.bones != null && _boneMeta.Length == _cachedRig.bones.Length)
@@ -1398,20 +1453,24 @@ public sealed class BoneTransformEngine
                     var body = controller != null && !controller.InBodyLoading ? controller.BodyData : null;
                     if (body != null)
                     {
-                        main = body.mainHand;
-                        off = body.offHand;
+                        // Weapons / shields / bows / held magic: HeroBodyData.mainHand / offHand (ItemEquip.GetItemSocket).
+                        AddAnchorSocket(body.mainHand, false);
+                        AddAnchorSocket(body.offHand, false);
+                        // Arm-centred spell VFX: VCCharacterMagicVFX (VFXParent.CharacterWrist) parents to
+                        // VHeroController.MainHandWrist / OffHandWrist = HeroBodyData.mainHandWrist / offHandWrist.
+                        AddAnchorSocket(body.mainHandWrist, false, body.mainHand, body.offHand);
+                        AddAnchorSocket(body.offHandWrist, false, body.mainHand, body.offHand);
+                        // Visible Sheath Gear: sheathed / reserve weapons, shields, bows on its hip and back sockets.
+                        AddVsgSockets(body);
                     }
                 }
             }
         }
-        catch
-        {
-            main = null;
-            off = null;
-        }
+        catch { }
 
-        // Inventory / Character Sheet preview: the HeroRenderer body carries its own tagged weapon sockets
-        // (VHeroRendererBase.MainHandSocket / OffHandSocket), separate from the world hero's HeroBodyData.
+        // Inventory / Character Sheet preview: the HeroRenderer body carries its own tagged sockets
+        // (VHeroRendererBase.MainHandSocket / OffHandSocket / MainHandWristSocket / OffHandWristSocket), separate from the
+        // world hero's HeroBodyData. CharacterMagic parents the preview's magic VFX to them (CustomHeroClothes path).
         try
         {
             if (HasActiveOverrides && _previewRig != null && !RuntimeCompat.Same(_previewRig, _cachedRig) &&
@@ -1421,21 +1480,15 @@ public sealed class BoneTransformEngine
                 var view = _previewRig.GetComponentInParent<Awaken.TG.Main.UI.HeroRendering.VHeroRendererBase>();
                 if (view != null)
                 {
-                    pvMain = view.MainHandSocket;
-                    pvOff = view.OffHandSocket;
+                    AddAnchorSocket(view.MainHandSocket, true);
+                    AddAnchorSocket(view.OffHandSocket, true);
+                    AddAnchorSocket(view.MainHandWristSocket, true, view.MainHandSocket, view.OffHandSocket);
+                    AddAnchorSocket(view.OffHandWristSocket, true, view.MainHandSocket, view.OffHandSocket);
                 }
             }
         }
-        catch
-        {
-            pvMain = null;
-            pvOff = null;
-        }
+        catch { }
 
-        int mainId = main != null ? main.GetInstanceID() : 0;
-        int offId = off != null ? off.GetInstanceID() : 0;
-        int pvMainId = pvMain != null ? pvMain.GetInstanceID() : 0;
-        int pvOffId = pvOff != null ? pvOff.GetInstanceID() : 0;
         for (int i = _heldAnchors.Count - 1; i >= 0; i--)
         {
             var a = _heldAnchors[i];
@@ -1444,22 +1497,136 @@ public sealed class BoneTransformEngine
                 _heldAnchors.RemoveAt(i);
                 continue;
             }
-            if (a.SocketId != 0 && (a.SocketId == mainId || a.SocketId == offId || a.SocketId == pvMainId || a.SocketId == pvOffId)) continue;
+            if (a.SocketId != 0 && _liveAnchorIds.Contains(a.SocketId)) continue;
             ReleaseAnchor(a);
             _heldAnchors.RemoveAt(i);
         }
 
+        if (_anchorCandidates.Count == 0) return;
+
         // Ensure Kandra's AnimationPostProcessingJob (scheduled right before CollectBoneMatrices) has finished writing
-        // bone Transforms before we read bone localToWorldMatrix or update weapon socket localPosition.
-        if (main != null || off != null || pvMain != null || pvOff != null)
+        // bone Transforms before we read bone localToWorldMatrix or update any socket / attachment localPosition.
+        try { AnimationPostProcessingService.JobHandle.Complete(); } catch { }
+
+        for (int i = 0; i < _anchorCandidates.Count; i++)
         {
-            try { AnimationPostProcessingService.JobHandle.Complete(); } catch { }
+            var t = _anchorCandidates[i];
+            if (t == null) continue;
+            try { DriveAnchor(t, t.GetInstanceID(), _anchorCandidatePreview[i]); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Queues what has to be shifted for <paramref name="socket"/> this frame.
+    /// A plain socket (MainHand / OffHand, child of the HandSlot) is shifted itself. A socket that is a SKINNING BONE of
+    /// the rig (the wrist sockets ARE the LeftWrist / RightWrist bones in both FppArms and HeroMale/Female_TPP) must never
+    /// move - Kandra would read it and our GPU edits would apply on top a second time - so the attachments parented
+    /// under it (spell VFX) are shifted instead. Anything that has a skinning bone below it is never moved.
+    /// </summary>
+    private void AddAnchorSocket(Transform socket, bool preview, Transform excludeBranchA = null, Transform excludeBranchB = null)
+    {
+        if (socket == null) return;
+        var lookup = preview ? _previewBoneIndexByInstanceId : _boneIndexByInstanceId;
+        var ancestors = preview ? _previewRigAncestorIds : _rigAncestorIds;
+        int id = socket.GetInstanceID();
+        if (!lookup.ContainsKey(id))
+        {
+            if (!ancestors.Contains(id)) AddAnchorCandidate(socket, id, preview);
+            return;
         }
 
-        if (main != null) DriveAnchor(main, mainId, false);
-        if (off != null && offId != mainId) DriveAnchor(off, offId, false);
-        if (pvMain != null) DriveAnchor(pvMain, pvMainId, true);
-        if (pvOff != null && pvOffId != pvMainId) DriveAnchor(pvOff, pvOffId, true);
+        int n = socket.childCount;
+        for (int c = 0; c < n; c++)
+        {
+            var child = socket.GetChild(c);
+            if (child == null) continue;
+            int cid = child.GetInstanceID();
+            if (lookup.ContainsKey(cid) || ancestors.Contains(cid)) continue; // merged / copied skinning bones
+            // Never shift a branch that already holds a separately anchored hand socket (prevents double-shifting).
+            if ((excludeBranchA != null && excludeBranchA.IsChildOf(child)) ||
+                (excludeBranchB != null && excludeBranchB.IsChildOf(child)))
+                continue;
+            AddAnchorCandidate(child, cid, preview);
+        }
+    }
+
+    /// <summary>
+    /// Queues Visible Sheath Gear's 4 root sockets (world hero only; VSG never touches the Inventory / Character Sheet
+    /// preview and only shows gear in TPP). Only the roots are shifted: their template positions sit on the body surface
+    /// (hip sides, upper back), so moving them by the skin displacement of their owning bone (hips / torso) keeps the
+    /// item's contact point on the edited body while the whole subtree (VSG offset + reserve sockets, the item, its
+    /// placement-slider offset) stays rigid. Never a child as well, so nothing is shifted twice.
+    /// The sockets are looked up by name only when the body or a parent's child count changes (VSG creates them lazily
+    /// on the first sheath), so this costs two childCount reads per frame when VSG is not installed.
+    /// </summary>
+    private void AddVsgSockets(Awaken.TG.Main.Heroes.Combat.HeroBodyData body)
+    {
+        // Same parent choice as VSG's GetOrCreateHeroSockets.
+        Transform hipParent = body.hips != null ? body.hips : body.transform;
+        Transform backParent = body.torso != null ? body.torso
+            : (body.spine2 != null ? body.spine2 : (body.spine != null ? body.spine : hipParent));
+        if (hipParent == null || backParent == null) return;
+
+        int bodyId = body.GetInstanceID();
+        int hipId = hipParent.GetInstanceID();
+        int backId = backParent.GetInstanceID();
+        int hipCount = hipParent.childCount;
+        int backCount = backParent.childCount;
+        bool rescan = bodyId != _vsgBodyId || hipId != _vsgHipParentId || backId != _vsgBackParentId ||
+                      hipCount != _vsgHipChildCount || backCount != _vsgBackChildCount;
+        if (!rescan)
+        {
+            for (int i = 0; i < _vsgSockets.Length; i++)
+            {
+                if (_vsgFound[i] && _vsgSockets[i] == null) { rescan = true; break; }
+            }
+        }
+
+        if (rescan)
+        {
+            for (int i = 0; i < _vsgSockets.Length; i++) { _vsgSockets[i] = null; _vsgFound[i] = false; }
+            ScanVsgSockets(hipParent, 0, 2);
+            ScanVsgSockets(backParent, 2, 4);
+            _vsgBodyId = bodyId;
+            _vsgHipParentId = hipId;
+            _vsgBackParentId = backId;
+            _vsgHipChildCount = hipCount;
+            _vsgBackChildCount = backCount;
+        }
+
+        for (int i = 0; i < _vsgSockets.Length; i++)
+        {
+            if (_vsgFound[i]) AddAnchorSocket(_vsgSockets[i], false);
+        }
+    }
+
+    private void ScanVsgSockets(Transform parent, int from, int to)
+    {
+        int n = parent.childCount;
+        for (int c = 0; c < n; c++)
+        {
+            var child = parent.GetChild(c);
+            if (child == null) continue;
+            string name = child.name;
+            if (name == null || !name.StartsWith("VSG_", StringComparison.Ordinal)) continue;
+            for (int i = from; i < to; i++)
+            {
+                // VSG reuses the first direct child with the name, so we anchor that one too.
+                if (!_vsgFound[i] && string.Equals(name, VsgRootSocketNames[i], StringComparison.Ordinal))
+                {
+                    _vsgSockets[i] = child;
+                    _vsgFound[i] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    private void AddAnchorCandidate(Transform t, int id, bool preview)
+    {
+        if (id == 0 || !_liveAnchorIds.Add(id)) return;
+        _anchorCandidates.Add(t);
+        _anchorCandidatePreview.Add(preview);
     }
 
     /// <summary>Puts every shifted socket back (rig rebind, mod shutdown).</summary>
@@ -1470,6 +1637,8 @@ public sealed class BoneTransformEngine
             try { ReleaseAnchor(_heldAnchors[i]); } catch { }
         }
         _heldAnchors.Clear();
+        _vsgBodyId = 0; // re-find the VSG sockets on the next rig
+        for (int i = 0; i < _vsgSockets.Length; i++) { _vsgSockets[i] = null; _vsgFound[i] = false; }
     }
 
     private static void ReleaseAnchor(HeldItemAnchor a)
@@ -1478,8 +1647,8 @@ public sealed class BoneTransformEngine
         if (s == null) return;
         Vector3 cur = s.localPosition;
         // Only undo our own shift: if something else rewrote the socket since, its value wins.
-        if ((cur - a.Written).sqrMagnitude < 1e-12f)
-            s.localPosition = cur - a.Applied;
+        if ((cur - a.Written).sqrMagnitude < AnchorMatchSqrEps)
+            s.localPosition = a.BaseLocal;
     }
 
     private void DriveAnchor(Transform socket, int socketId, bool preview)
@@ -1492,17 +1661,23 @@ public sealed class BoneTransformEngine
 
         Vector3 cur = socket.localPosition;
         Vector3 baseLocal = cur;
-        if (a != null && (cur - a.Written).sqrMagnitude < 1e-12f)
-            baseLocal = cur - a.Applied;
+        if (a != null && (cur - a.Written).sqrMagnitude < AnchorMatchSqrEps)
+            baseLocal = a.BaseLocal;
 
         Vector3 applied = Vector3.zero;
-        if (TryComputeAnchorShift(socket, baseLocal, preview, out Vector3 worldShift))
+        int ownerBone = -1;
+        var parent = socket.parent;
+        bool parentValid = parent == null || Mathf.Abs(parent.localToWorldMatrix.determinant) >= 1e-12f;
+        if (parentValid && TryComputeAnchorShift(socket, baseLocal, preview, out Vector3 worldShift, out ownerBone))
         {
-            var parent = socket.parent;
             applied = parent != null ? parent.InverseTransformVector(worldShift) : worldShift;
             if (float.IsNaN(applied.x) || float.IsNaN(applied.y) || float.IsNaN(applied.z) ||
                 float.IsInfinity(applied.x) || float.IsInfinity(applied.y) || float.IsInfinity(applied.z))
                 applied = Vector3.zero;
+        }
+        else
+        {
+            worldShift = Vector3.zero;
         }
 
         if (applied.sqrMagnitude < 1e-12f)
@@ -1522,8 +1697,33 @@ public sealed class BoneTransformEngine
             a = new HeldItemAnchor { Socket = socket, SocketId = socketId, Preview = preview };
             _heldAnchors.Add(a);
         }
+        a.BaseLocal = baseLocal;
         a.Applied = applied;
         a.Written = socket.localPosition;
+        LogAnchorOnce(socket, socketId, ownerBone, preview, worldShift);
+    }
+
+    private static readonly HashSet<long> _loggedAnchorKeys = new HashSet<long>();
+
+    /// <summary>Field diagnostics: what got anchored to which bone and by how much (once per socket/mode, capped).</summary>
+    private void LogAnchorOnce(Transform socket, int socketId, int ownerBone, bool preview, Vector3 worldShift)
+    {
+        if (_loggedAnchorKeys.Count >= 32) return;
+        bool tpp = false;
+        try { tpp = Hero.TppActive; } catch { }
+        int mode = preview ? 2 : (tpp ? 1 : 0);
+        long key = ((long)socketId << 2) | (uint)mode;
+        if (!_loggedAnchorKeys.Add(key)) return;
+        try
+        {
+            var rig = preview ? _previewRig : _cachedRig;
+            string bone = rig != null && rig.bones != null && ownerBone >= 0 && ownerBone < rig.bones.Length && rig.bones[ownerBone] != null
+                ? rig.bones[ownerBone].name : "?";
+            string parent = socket.parent != null ? socket.parent.name : "-";
+            Plugin.Log.LogInfo($"[Bones] Anchored '{parent}/{socket.name}' to bone '{bone}' (shift {worldShift.magnitude:0.000} m, " +
+                               $"{(preview ? "preview" : (tpp ? "TPP" : "FPP"))}).");
+        }
+        catch { }
     }
 
     /// <summary>
@@ -1531,15 +1731,17 @@ public sealed class BoneTransformEngine
     /// socket's un-shifted position expressed in its owning rig bone's frame, re-evaluated through that bone's FINAL
     /// (edited) matrix. Exactly the displacement a vertex fully weighted to that bone at the socket's position gets.
     /// </summary>
-    private bool TryComputeAnchorShift(Transform socket, Vector3 baseLocal, bool preview, out Vector3 worldShift)
+    private bool TryComputeAnchorShift(Transform socket, Vector3 baseLocal, bool preview, out Vector3 worldShift, out int bone)
     {
         worldShift = Vector3.zero;
+        bone = -1;
         var rig = preview ? _previewRig : _cachedRig;
         var lookup = preview ? _previewBoneIndexByInstanceId : _boneIndexByInstanceId;
         if (rig == null || rig.bones == null) return false;
-        if (lookup.ContainsKey(socket.GetInstanceID())) return false; // a skinning bone itself: already edited on the GPU
+        // A skinning bone (or anything with one below it) is never moved: Kandra reads it and the GPU edit would apply twice.
+        // Attachments under such a bone are anchored individually (see AddAnchorSocket).
+        if (lookup.ContainsKey(socket.GetInstanceID())) return false;
 
-        int bone = -1;
         for (var p = socket.parent; p != null; p = p.parent)
         {
             if (lookup.TryGetValue(p.GetInstanceID(), out int idx)) { bone = idx; break; }

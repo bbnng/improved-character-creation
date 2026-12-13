@@ -2386,11 +2386,37 @@ public sealed unsafe class FaceMorphEngine
         unchecked
         {
             int h = 23;
+            var head = ctx.FindHeadRenderer();
+            if (head != null && head.rendererData.mesh != null)
+            {
+                h = h * 31 + head.GetInstanceID();
+                h = h * 31 + head.rendererData.mesh.GetInstanceID();
+            }
+            // Only hash head-companion renderers (eyes, brows, lashes, teeth, hair, beard) so equipping/unequipping
+            // weapons, armor, gloves, boots, or hand meshes NEVER invalidates FaceMorphEngine or re-runs K-NN hair anchoring!
+            var markers = ctx.Markers?.KandraMarkers;
             foreach (var r in ctx.Renderers)
             {
-                if (r == null || r.rendererData.mesh == null) continue;
+                if (r == null || r == head || r.rendererData.mesh == null) continue;
+                var mesh = r.rendererData.mesh;
+                bool isCompanion = TargetContext.IsHeadCompanionMeshName(mesh.Name) || r.GetComponentInParent<HairController>() != null;
+                if (!isCompanion && markers != null)
+                {
+                    for (int i = 0; i < markers.Length; i++)
+                    {
+                        var mk = markers[i];
+                        if (mk.Renderer != r) continue;
+                        if ((mk.MaterialType & (RendererMarkerMaterialType.Head | RendererMarkerMaterialType.Face |
+                                                RendererMarkerMaterialType.Eyes | RendererMarkerMaterialType.Eyebrows)) != 0)
+                        {
+                            isCompanion = true;
+                            break;
+                        }
+                    }
+                }
+                if (!isCompanion) continue;
                 h = h * 31 + r.GetInstanceID();
-                h = h * 31 + r.rendererData.mesh.GetInstanceID();
+                h = h * 31 + mesh.GetInstanceID();
             }
             return h;
         }

@@ -10,6 +10,7 @@ using Awaken.TG.Assets;
 using Awaken.TG.Graphics.Cutscenes;
 using Awaken.TG.MVC;
 using Awaken.TG.Main.Character.Features;
+using Awaken.TG.Main.Character.Features.Config;
 using Awaken.TG.Main.Fights.NPCs;
 using Awaken.TG.Main.Heroes;
 using Awaken.TG.Main.Heroes.CharacterCreators;
@@ -86,6 +87,10 @@ internal static class HarmonyPatches
         TryPatch(harmony,
             AccessTools.Method(typeof(CustomHeroClothes), nameof(CustomHeroClothes.LoadEquipped)),
             prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CustomHeroClothes_LoadEquipped_Prefix)));
+        // NPC Editor studio: the Hero body prefab's CharacterDefaultClothes (bra + pants) must not be put on an NPC
+        TryPatch(harmony,
+            AccessTools.Method(typeof(CharacterDefaultClothes), nameof(CharacterDefaultClothes.AddTo)),
+            prefix: new HarmonyMethod(typeof(HarmonyPatches), nameof(CharacterDefaultClothes_AddTo_Prefix)));
 
         // 6. Attach native uGUI after CharacterCreator.OnFullyInitialized completes (View, Tabs & Body tab are all live).
         TryPatch(harmony,
@@ -715,6 +720,55 @@ internal static class HarmonyPatches
         catch (Exception ex)
         {
             Plugin.Log.LogWarning($"[Harmony.CustomHeroClothes] {ex.Message}");
+            return true;
+        }
+    }
+
+    private static FieldInfo _fDefaultClothesMeshes;
+
+    /// <summary>
+    /// VHeroRendererBase.LoadAllBodyFeatures adds the Hero body prefab's default underwear (CharacterDefaultClothes:
+    /// female bra + pants) as extra MeshFeatures. On an NPC studio that is a phantom Hero bra the NPC never wears: skip it
+    /// (the NPC's own underwear comes with its copied BodyFeatures). The removal cache is set to an empty array so the
+    /// game's later RemoveClothesSpawnedFromPrefab stays a silent no-op.
+    /// </summary>
+    private static bool CharacterDefaultClothes_AddTo_Prefix(
+        CharacterDefaultClothes __instance,
+        BodyFeatures features,
+        bool cacheForFutureRemoval,
+#if IL2CPP
+        ref il2cppunitask::Cysharp.Threading.Tasks.UniTask __result)
+#else
+        ref Cysharp.Threading.Tasks.UniTask __result)
+#endif
+    {
+        try
+        {
+            if (__instance == null || features == null || Plugin.NpcAddon == null) return true;
+            if (!Plugin.NpcAddon.SkipStudioDefaultClothes(features)) return true;
+
+            if (cacheForFutureRemoval)
+            {
+                _fDefaultClothesMeshes ??= RuntimeCompat.Field(typeof(CharacterDefaultClothes), "_meshes");
+                if (_fDefaultClothesMeshes != null && _fDefaultClothesMeshes.GetValue(__instance) == null)
+                {
+#if IL2CPP
+                    _fDefaultClothesMeshes.SetValue(__instance, new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<MeshFeature>(0));
+#else
+                    _fDefaultClothesMeshes.SetValue(__instance, new MeshFeature[0]);
+#endif
+                }
+            }
+#if IL2CPP
+            __result = il2cppunitask::Cysharp.Threading.Tasks.UniTask.CompletedTask;
+#else
+            __result = Cysharp.Threading.Tasks.UniTask.CompletedTask;
+#endif
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[Harmony.CharacterDefaultClothes] {ex.Message}");
             return true;
         }
     }

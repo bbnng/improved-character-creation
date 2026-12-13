@@ -2219,7 +2219,9 @@ public sealed class NativeRaceMenuHost
         }
 
         // Separate General Undo/Redo (Ctrl+Z / Ctrl+Shift+Z) outside of Sculpt mode (throttled when idle, instant on mouse release)
+        // (IsVanillaFaceResetting also spans an NPC studio look restore: never commit a half-restored look)
         bool undoBlocked = _waitingForPreviewBody || _pendingVanillaSnapshotRefresh || Plugin.Applier.IsApplying ||
+                           IsVanillaFaceResetting ||
                            (_creatorModel?.HeroRenderer != null && _creatorModel.HeroRenderer.IsLoading);
         float undoNow = Time.unscaledTime;
         if (undoNow >= _nextUndoTickTime || Input.GetMouseButtonUp(0))

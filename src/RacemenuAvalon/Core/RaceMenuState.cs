@@ -344,6 +344,18 @@ public class RaceMenuState
     // MeshName -> sparse vertex deltas
     public Dictionary<string, SculptMeshDelta> Sculpts = new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
 
+    /// <summary>
+    /// NPC Editor only (never set for the hero, never written into presets): EXACT head mesh name -> sparse vertex deltas
+    /// that stand in for head blendshapes the target mesh does not have. The Character Creator head
+    /// (<c>*_CharacterCreator_*</c>: CC_Base_Face_01..08) and the in-world NPC head (<c>*_Random_Talking_*</c>:
+    /// CC_Base_Old / Thin / Heavy / Manly + expressions) share their topology but NOT their head-shape blendshapes, so a
+    /// look built on one of them is "bridged" onto the other as a vertex offset. SculptEngine adds it on top of the sculpt
+    /// of that exact mesh and never saves it back into <see cref="Sculpts"/>.
+    /// </summary>
+    public Dictionary<string, SculptMeshDelta> HeadShapeBridges;
+
+    public bool ShouldSerializeHeadShapeBridges() => HeadShapeBridges != null && HeadShapeBridges.Count > 0;
+
     public RaceMenuState Clone()
     {
         var clone = new RaceMenuState
@@ -408,6 +420,13 @@ public class RaceMenuState
                 if (kv.Value != null) clone.Sculpts[kv.Key] = kv.Value.Clone();
         }
 
+        if (HeadShapeBridges != null && HeadShapeBridges.Count > 0)
+        {
+            clone.HeadShapeBridges = new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
+            foreach (var kv in HeadShapeBridges)
+                if (kv.Value != null) clone.HeadShapeBridges[kv.Key] = kv.Value.Clone();
+        }
+
         return clone;
     }
 
@@ -437,6 +456,14 @@ public class RaceMenuState
         FaceOverlays ??= new List<OverlayLayer>();
         BodyOverlays ??= new List<OverlayLayer>();
         Sculpts ??= new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
+        if (HeadShapeBridges != null)
+        {
+            List<string> badBridges = null;
+            foreach (var kv in HeadShapeBridges)
+                if (kv.Value?.VertexDeltas == null || kv.Value.VertexDeltas.Count == 0 || kv.Value.VertexCount <= 0)
+                    (badBridges ??= new List<string>()).Add(kv.Key);
+            if (badBridges != null) foreach (var k in badBridges) HeadShapeBridges.Remove(k);
+        }
         if (!Enum.IsDefined(typeof(PresetScope), Scope)) Scope = PresetScope.Full;
 
         OverallHeight = SafeFloat(OverallHeight, 1.0f);
@@ -546,6 +573,7 @@ public class RaceMenuState
         FaceOverlays.Clear();
         BodyOverlays.Clear();
         Sculpts.Clear();
+        HeadShapeBridges?.Clear();
     }
 
     // =========================================================================================================
@@ -601,6 +629,7 @@ public class RaceMenuState
         {
             var full = Clone();
             full.Scope = PresetScope.Full;
+            full.HeadShapeBridges = null; // NPC-only, tied to one NPC's head mesh: never part of a portable preset
             return full;
         }
 
@@ -685,6 +714,7 @@ public class RaceMenuState
 
         if (face)
         {
+            if (sv.Captured) target.HeadShapeBridges?.Clear();
             target.FaceMorphs.Clear();
             foreach (var kv in source.FaceMorphs) target.FaceMorphs[kv.Key] = kv.Value;
 
@@ -748,7 +778,11 @@ public class RaceMenuState
         target.CreatedUtc = copy.CreatedUtc;
         target.CharacterName = copy.CharacterName;
         // An uncaptured (legacy) preset has no vanilla indices: keep the target's so nothing is reset to -1.
-        if (copy.Vanilla.Captured) target.Vanilla = copy.Vanilla;
+        if (copy.Vanilla.Captured)
+        {
+            target.Vanilla = copy.Vanilla;
+            target.HeadShapeBridges?.Clear();
+        }
         target.Assets = copy.Assets;
         target.Morphs = copy.Morphs;
         target.Colors = copy.Colors;

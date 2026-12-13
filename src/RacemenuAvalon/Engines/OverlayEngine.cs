@@ -49,6 +49,8 @@ public sealed class OverlayEngine
         public float[] Emissive = new float[4];
         public Texture Normal;       // normal map of an untransformed slot (or null)
         public bool RefreshQueued;
+        public int LastCompositeSig;
+        public bool LastHadIslands;
     }
 
     private readonly Zone _face = new Zone { IsFace = true };
@@ -172,11 +174,36 @@ public sealed class OverlayEngine
             return;
         }
 
-        var groups = BuildGroups(ctx, active, InkChannels);
-
         int res = MinCompositeResolution;
         foreach (var (_, tex) in active) res = Mathf.Max(res, Mathf.Max(tex.width, tex.height));
         res = Mathf.Clamp(res, MinCompositeResolution, MaxCompositeResolution);
+
+        var mats = ctx.GetInstancedMaterialsByMarker(marker);
+        int compositeSig = ComputeZoneSignature(ctx, active, res, out bool anyTransformed);
+
+        // Fast path: composite RT + ink channels are already up to date for this exact layer/skin signature.
+        // Skip 2048x2048 GPU compositing and GenerateMips(); only bind the existing RT onto materials that don't have it yet
+        // (e.g. newly spawned Inventory previews or FPP <-> TPP body reloads).
+        if (zone.Active && zone.Rt != null && zone.Rt.IsCreated() && zone.Rt.width == res &&
+            !anyPending && compositeSig == zone.LastCompositeSig && (!anyTransformed || zone.LastHadIslands))
+        {
+            var curNormal = PickNormal(ordered, out bool fastNormalPending);
+            if (fastNormalPending) QueueRefreshWhenLoaded(ctx, isFace);
+            if (!fastNormalPending && ReferenceEquals(curNormal, zone.Normal))
+            {
+                foreach (var (renderer, _, mat) in mats)
+                {
+                    if (!mat.HasProperty(TattooMaskMapId)) continue;
+                    if (mat.GetTexture(TattooMaskMapId) == zone.Rt) continue;
+                    WriteMaterial(zone, mat);
+                    renderer.TexturesChanged();
+                }
+                return;
+            }
+        }
+
+        var groups = BuildGroups(ctx, active, InkChannels);
+
         if (zone.Rt == null || zone.Rt.width != res || !zone.Rt.IsCreated())
         {
             ReleaseRt(zone);
@@ -193,16 +220,10 @@ public sealed class OverlayEngine
             zone.Rt.Create();
         }
 
-        var mats = ctx.GetInstancedMaterialsByMarker(marker);
-
         // A moved / scaled / rotated slot is drawn island by island (see DrawIslands): needs the zone's UV island mesh
         UvIslandSet islands = null;
-        foreach (var (l, _) in active)
-        {
-            if (IsIdentity(l)) continue;
+        if (anyTransformed)
             islands = UvIslands.Get(mats, TattooMaskMapId, isFace ? "Face" : "Body");
-            break;
-        }
 
         if (!Composite(zone, groups, islands))
         {
@@ -228,6 +249,48 @@ public sealed class OverlayEngine
             renderer.TexturesChanged();
         }
         zone.Active = true;
+        zone.LastHadIslands = islands != null && islands.Mesh != null;
+        zone.LastCompositeSig = (!anyPending && !normalPending && (!anyTransformed || zone.LastHadIslands)) ? compositeSig : 0;
+    }
+
+    private static int ComputeZoneSignature(TargetContext ctx, List<(OverlayLayer layer, Texture2D tex)> active, int res, out bool anyTransformed)
+    {
+        anyTransformed = false;
+        unchecked
+        {
+            int h = 17;
+            h = h * 31 + res;
+            bool needSkinColor = false;
+            for (int i = 0; i < active.Count; i++)
+            {
+                var (l, tex) = active[i];
+                if (!IsIdentity(l)) anyTransformed = true;
+                if (l.BlendMode != OverlayBlendMode.Alpha) needSkinColor = true;
+                h = h * 31 + l.SlotIndex;
+                h = h * 31 + (l.AssetId?.GetHashCode() ?? 0);
+                h = h * 31 + (tex != null ? tex.GetInstanceID() : 0);
+                h = h * 31 + Mathf.RoundToInt(l.Color.r * 1000f);
+                h = h * 31 + Mathf.RoundToInt(l.Color.g * 1000f);
+                h = h * 31 + Mathf.RoundToInt(l.Color.b * 1000f);
+                h = h * 31 + Mathf.RoundToInt(l.Color.a * 1000f);
+                h = h * 31 + Mathf.RoundToInt(l.Opacity * 1000f);
+                h = h * 31 + Mathf.RoundToInt(l.Emissive * 1000f);
+                h = h * 31 + (int)l.BlendMode;
+                h = h * 31 + Mathf.RoundToInt(l.OffsetX * 10000f);
+                h = h * 31 + Mathf.RoundToInt(l.OffsetY * 10000f);
+                h = h * 31 + Mathf.RoundToInt(l.ScaleX * 10000f);
+                h = h * 31 + Mathf.RoundToInt(l.ScaleY * 10000f);
+                h = h * 31 + Mathf.RoundToInt(l.Rotation * 1000f);
+            }
+            if (needSkinColor)
+            {
+                Color skin = Plugin.Colors.GetDisplaySkinColor(ctx, Plugin.ActiveState?.Colors);
+                h = h * 31 + Mathf.RoundToInt(skin.r * 1000f);
+                h = h * 31 + Mathf.RoundToInt(skin.g * 1000f);
+                h = h * 31 + Mathf.RoundToInt(skin.b * 1000f);
+            }
+            return h == 0 ? 1 : h;
+        }
     }
 
     private static void WriteMaterial(Zone zone, Material mat)
@@ -572,6 +635,8 @@ public sealed class OverlayEngine
         }
         zone.Active = false;
         zone.Normal = null;
+        zone.LastCompositeSig = 0;
+        zone.LastHadIslands = false;
         Array.Clear(zone.UsedChannel, 0, 4);
         ReleaseRt(zone);
     }

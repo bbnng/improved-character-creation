@@ -38,9 +38,32 @@ public static class KandraGpu
         public string MeshName;
         public int VertCount;
         public VertArray Data;
+        public bool SharedSnapshot; // true while Data is also referenced by SourceSnapshots (copy-on-write on next Upload)
         public bool UploadedToGpu;
         public uint LastUploadedStart;
         public bool WasResidentLastTick;
+    }
+
+    private struct SourceKey : IEquatable<SourceKey>
+    {
+        public string Owner;
+        public int SourceMeshId;
+
+        public bool Equals(SourceKey other) =>
+            SourceMeshId == other.SourceMeshId && string.Equals(Owner, other.Owner, StringComparison.Ordinal);
+
+        public override bool Equals(object obj) => obj is SourceKey other && Equals(other);
+
+        public override int GetHashCode() => unchecked(((Owner?.GetHashCode() ?? 0) * 397) ^ SourceMeshId);
+    }
+
+    private sealed class SourceSnapshot
+    {
+        public int GpuStateSig;
+        public int VertCount;
+        public VertArray Data; // null when IsPristine == true
+        public bool IsPristine;
+        public string MeshName;
     }
 
     private static VertArray _scratch; // pristine uploads (not cached)
@@ -76,6 +99,10 @@ public static class KandraGpu
     // Keyed by Unity InstanceID (int) instead of KandraMesh object reference so IL2CPP interop wrapper identity
     // never misses a lookup and per-frame Tick() does zero managed-to-native Equals calls.
     private static readonly Dictionary<int, CachedVerts> Cache = new Dictionary<int, CachedVerts>();
+    // Final composed vertex buffers keyed by (owner, original shared KandraMesh InstanceID) and tagged with gpuStateSig.
+    // Lets Inventory / Character Sheet previews and 1st <-> 3rd person reloads reuse the already-packed GPU vertices in
+    // <0.5 ms with zero disk reads, zero K-NN hair anchoring, and without clobbering the Hero's bound engine caches.
+    private static readonly Dictionary<SourceKey, SourceSnapshot> SourceSnapshots = new Dictionary<SourceKey, SourceSnapshot>();
     private static readonly List<int> _staleIds = new List<int>(4);
     private static FieldInfo _origVertsBufferField;
 
@@ -91,18 +118,168 @@ public static class KandraGpu
     public static void ClearCache()
     {
         Cache.Clear();
+        SourceSnapshots.Clear();
     }
 
     /// <summary>Drops the cached vertices uploaded for one character (its profile was replaced or it was reset to vanilla).</summary>
     public static void ForgetOwner(string owner)
     {
-        if (string.IsNullOrEmpty(owner) || Cache.Count == 0) return;
-        var drop = new List<int>();
-        foreach (var kv in Cache)
-            if (string.Equals(kv.Value.Owner, owner, StringComparison.Ordinal))
-                drop.Add(kv.Key);
-        for (int i = 0; i < drop.Count; i++)
-            Cache.Remove(drop[i]);
+        if (string.IsNullOrEmpty(owner)) return;
+        if (Cache.Count > 0)
+        {
+            var drop = new List<int>();
+            foreach (var kv in Cache)
+                if (string.Equals(kv.Value.Owner, owner, StringComparison.Ordinal))
+                    drop.Add(kv.Key);
+            for (int i = 0; i < drop.Count; i++)
+                Cache.Remove(drop[i]);
+        }
+        if (SourceSnapshots.Count > 0)
+        {
+            var dropSnap = new List<SourceKey>();
+            foreach (var kv in SourceSnapshots)
+                if (string.Equals(kv.Key.Owner, owner, StringComparison.Ordinal))
+                    dropSnap.Add(kv.Key);
+            for (int i = 0; i < dropSnap.Count; i++)
+                SourceSnapshots.Remove(dropSnap[i]);
+        }
+    }
+
+    /// <summary>
+    /// Records the FINAL composed vertex buffer (or pristine state) for every isolated renderer in <paramref name="renderers"/>
+    /// after Sculpt, BodyMorphs, and FaceMorphs have all finished running for <paramref name="gpuStateSig"/>.
+    /// </summary>
+    public static void CommitSourceSnapshots(string owner, int gpuStateSig, IList<KandraRenderer> renderers)
+    {
+        if (string.IsNullOrEmpty(owner) || gpuStateSig == 0 || renderers == null || renderers.Count == 0) return;
+        for (int i = 0; i < renderers.Count; i++)
+        {
+            var r = renderers[i];
+            if (r == null) continue;
+            var clone = r.rendererData.mesh;
+            if (clone == null || !MeshIsolation.IsPrivate(clone)) continue;
+            var src = MeshIsolation.GetSource(clone);
+            if (src == null) continue;
+
+            int cloneId = clone.GetInstanceID();
+            var sk = new SourceKey { Owner = owner, SourceMeshId = src.GetInstanceID() };
+            if (Cache.TryGetValue(cloneId, out var cached) && cached.Data != null && cached.VertCount == clone.vertexCount)
+            {
+                cached.SharedSnapshot = true;
+                SourceSnapshots[sk] = new SourceSnapshot
+                {
+                    GpuStateSig = gpuStateSig,
+                    VertCount = cached.VertCount,
+                    Data = cached.Data,
+                    IsPristine = false,
+                    MeshName = cached.MeshName
+                };
+            }
+            else
+            {
+                SourceSnapshots[sk] = new SourceSnapshot
+                {
+                    GpuStateSig = gpuStateSig,
+                    VertCount = clone.vertexCount,
+                    Data = null,
+                    IsPristine = true,
+                    MeshName = clone.Name ?? clone.name ?? ""
+                };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fast path for Inventory previews and 1st &lt;-&gt; 3rd person body reloads: if EVERY isolated renderer in
+    /// <paramref name="renderers"/> has an up-to-date composed snapshot for (<paramref name="owner"/>,
+    /// <paramref name="gpuStateSig"/>), uploads them straight to Kandra's GPU buffer and returns true so Sculpt /
+    /// BodyMorph / FaceMorph can be skipped completely.
+    /// </summary>
+    public static bool TryApplyFromSourceCache(string owner, int gpuStateSig, IList<KandraRenderer> renderers, out int uploadedCount)
+    {
+        uploadedCount = 0;
+        if (string.IsNullOrEmpty(owner) || gpuStateSig == 0 || renderers == null || renderers.Count == 0)
+            return false;
+
+        // Pass 1: verify EVERY isolated renderer has a valid snapshot for this exact gpuStateSig before touching Cache/GPU.
+        int eligible = 0;
+        for (int i = 0; i < renderers.Count; i++)
+        {
+            var r = renderers[i];
+            if (r == null) continue;
+            var clone = r.rendererData.mesh;
+            if (clone == null || MeshIsolation.IsRefused(r)) continue;
+            if (!MeshIsolation.IsPrivate(clone)) return false;
+            var src = MeshIsolation.GetSource(clone);
+            if (src == null) return false;
+            var sk = new SourceKey { Owner = owner, SourceMeshId = src.GetInstanceID() };
+            if (!SourceSnapshots.TryGetValue(sk, out var snap) || snap.GpuStateSig != gpuStateSig || snap.VertCount != clone.vertexCount)
+                return false;
+            eligible++;
+        }
+        if (eligible == 0) return false;
+
+        // Pass 2: every needed mesh hit the snapshot cache -> register in Cache and upload resident ones straight to GPU.
+        var mgr = KandraRendererManager.Instance;
+        GraphicsBuffer buffer = null;
+        for (int i = 0; i < renderers.Count; i++)
+        {
+            var r = renderers[i];
+            if (r == null) continue;
+            var clone = r.rendererData.mesh;
+            if (clone == null || !MeshIsolation.IsPrivate(clone) || MeshIsolation.IsRefused(r)) continue;
+            var src = MeshIsolation.GetSource(clone);
+            if (src == null) continue;
+
+            var sk = new SourceKey { Owner = owner, SourceMeshId = src.GetInstanceID() };
+            var snap = SourceSnapshots[sk];
+            int cloneId = clone.GetInstanceID();
+
+            if (snap.IsPristine || snap.Data == null)
+            {
+                Cache.Remove(cloneId);
+                continue;
+            }
+
+            if (Cache.TryGetValue(cloneId, out var existing) && ReferenceEquals(existing.Data, snap.Data) &&
+                existing.UploadedToGpu && existing.WasResidentLastTick)
+            {
+                continue;
+            }
+
+            var entry = new CachedVerts
+            {
+                Mesh = clone,
+                Owner = owner,
+                MeshName = snap.MeshName,
+                VertCount = snap.VertCount,
+                Data = snap.Data,
+                SharedSnapshot = true,
+                UploadedToGpu = false
+            };
+            Cache[cloneId] = entry;
+
+            try
+            {
+                if (mgr != null && mgr.MeshManager != null && mgr.MeshManager.TryGetMeshMemory(clone, out var mem))
+                {
+                    buffer ??= GetBuffer(mgr);
+                    if (buffer != null)
+                    {
+                        SendToGpu(buffer, entry.Data, (int)mem.verticesMemory.start, entry.VertCount);
+                        entry.UploadedToGpu = true;
+                        entry.WasResidentLastTick = true;
+                        entry.LastUploadedStart = mem.verticesMemory.start;
+                    }
+                }
+                uploadedCount++;
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[KandraGpu] Source-cache upload failed for '{entry.MeshName}': {ex.Message}");
+            }
+        }
+        return true;
     }
 
     /// <summary>Number of cached meshes uploaded for <paramref name="owner"/>.</summary>
@@ -158,7 +335,7 @@ public static class KandraGpu
         VertArray packed;
         if (!pristine)
         {
-            if (!Cache.TryGetValue(id, out entry) || entry.Data == null || entry.Data.Length != vertCount)
+            if (!Cache.TryGetValue(id, out entry) || entry.Data == null || entry.Data.Length != vertCount || entry.SharedSnapshot)
             {
                 entry = new CachedVerts
                 {
@@ -166,7 +343,8 @@ public static class KandraGpu
                     Owner = owner,
                     MeshName = mesh.Name ?? mesh.name ?? "",
                     VertCount = vertCount,
-                    Data = NewVerts(vertCount)
+                    Data = NewVerts(vertCount),
+                    SharedSnapshot = false
                 };
                 Cache[id] = entry;
             }

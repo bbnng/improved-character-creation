@@ -136,6 +136,7 @@ return Affine.Mul(in a, in b);
     private KandraRenderer _activeRenderer;
     private KandraMesh _activeMesh;
     private string _activeMeshName; // cached: KandraMesh.Name is a native string call on IL2CPP
+    private bool _brushDataReady;   // true when topology, spatial chunks, blendshapes & neck seams are built (CharacterCreator only)
     private int _vertexCount;
     private float _meshCenterX;
     private Vector3 _meshCenter;
@@ -145,6 +146,9 @@ return Affine.Mul(in a, in b);
     private Vector3[] _baseTangents;
     private Vector2[] _uvs;
     private Vector3[] _deltas;             // Pure sculpt deltas (uploaded on top of _basePositions to GPU)
+    // NPC Editor head-shape bridge (RaceMenuState.HeadShapeBridges[exact head mesh name]) currently folded into _deltas.
+    // Kept separately so it is never saved into RaceMenuState.Sculpts and survives a sculpt reset; null = none.
+    private Vector3[] _bridgeApplied;
     private Vector3[] _sculptedPositions;  // _basePositions + _deltas (uploaded to GPU _originalVerticesBuffer)
     private Vector3[] _morphedLocalPositions; // _basePositions + active blendshapes + _deltas (for raycast & brush radius)
     private Vector3[] _currentNormals;
@@ -296,9 +300,11 @@ return Affine.Mul(in a, in b);
         _activeRenderer = null;
         _activeMesh = null;
         _activeMeshName = null;
+        _brushDataReady = false;
         _vertexCount = 0;
         _basePositions = null;
         _deltas = null;
+        _bridgeApplied = null;
         _sculptedPositions = null;
         _morphedLocalPositions = null;
         _skinnedWorldPositions = null;
@@ -375,7 +381,12 @@ return Affine.Mul(in a, in b);
     public void ClearAllSculptsForVanillaReset()
     {
         if (Plugin.ActiveState != null)
+        {
             Plugin.ActiveState.Sculpts.Clear();
+            // A new vanilla face replaces the look a head-shape bridge stood in for (NPC Editor): drop it as well
+            Plugin.ActiveState.HeadShapeBridges?.Clear();
+        }
+        _bridgeApplied = null;
 
         _undoStack.Clear();
         _redoStack.Clear();
@@ -406,10 +417,11 @@ return Affine.Mul(in a, in b);
         var renderer = preferredRenderer ?? ctx.FindHeadRenderer();
         if (renderer == null || renderer.rendererData.mesh == null) return false;
 
-        if (_activeRenderer == renderer && _activeMesh == renderer.rendererData.mesh && _basePositions != null)
+        if (_activeRenderer == renderer && _activeMesh == renderer.rendererData.mesh && _basePositions != null &&
+            (!ctx.IsCharacterCreator || _brushDataReady))
         {
             RefreshMorphComposition();
-            UpdateSkinnedWorldMesh();
+            if (_brushDataReady) UpdateSkinnedWorldMesh();
             return true;
         }
 
@@ -423,10 +435,18 @@ return Affine.Mul(in a, in b);
             if (renderer == null) return false;
             // Private mesh copies first (head + the companion body picked below): sculpts must never reach NPCs sharing
             // the assets. While Kandra releases a registered renderer this fails; MeshIsolation.IsolationCompleted re-applies.
-            bool isolated = MeshIsolation.EnsureIsolated(renderer, ctx != null && ctx.IsNpc ? MeshIsolation.NpcReserveFraction : 0.10f) != MeshIsolation.State.Pending;
+            var headState = MeshIsolation.EnsureIsolated(renderer, ctx != null && ctx.IsNpc ? MeshIsolation.NpcReserveFraction : 0.10f);
+            bool isolated = headState != MeshIsolation.State.Pending;
             if (ctx?.Renderers != null)
                 isolated &= MeshIsolation.EnsureIsolated(ctx);
             if (!isolated) return false;
+            if (ctx != null && ctx.IsNpc && headState == MeshIsolation.State.Refused)
+            {
+                // The NPC's head stays on the shared asset (Kandra pool too full for a copy right now): binding it would
+                // still write the isolated companion body's half of the skull = a torn neck seam. Retried when copies free up.
+                Plugin.Log.LogInfo($"[Sculpt] Not binding '{renderer.rendererData.mesh?.Name}' for {ctx.DisplayName}: its head could not get a private copy yet.");
+                return false;
+            }
 
             var mesh = renderer.rendererData.mesh; // read after isolation: the renderer may have just switched to its copy
             if (mesh == null) return false;
@@ -434,31 +454,35 @@ return Affine.Mul(in a, in b);
             var mgr = KandraRendererManager.Instance;
             if (mgr == null || mgr.StreamingManager == null) return false;
 
-            var data = KandraMeshBlob.Load(mesh, withBlendshapes: true);
+            // Outside Character Creator (live gameplay, 1st<->3rd switch, Inventory preview, NPCs) nobody is using the
+            // 3D sculpt brush: skip reading/decoding 20-38 blendshapes, adjacency topology, octree chunks & CPU skinning!
+            bool needBrushData = ctx != null && ctx.IsCharacterCreator;
+            var data = KandraMeshBlob.Load(mesh, withBlendshapes: needBrushData);
             if (data == null) return false;
             int vc = mesh.vertexCount;
 
             _activeRenderer = renderer;
             _activeMesh = mesh;
             _activeMeshName = mesh.Name;
+            _brushDataReady = needBrushData;
             _vertexCount = vc;
 
             _basePositions = new Vector3[vc];
             _baseNormals = new Vector3[vc];
             _baseTangents = new Vector3[vc];
-            _uvs = new Vector2[vc];
+            _uvs = needBrushData ? new Vector2[vc] : null;
             _deltas = new Vector3[vc];
             _sculptedPositions = new Vector3[vc];
-            _morphedLocalPositions = new Vector3[vc];
+            _morphedLocalPositions = needBrushData ? new Vector3[vc] : null;
             _currentNormals = new Vector3[vc];
             _currentTangents = new Vector3[vc];
-            _mask = new float[vc];
+            _mask = needBrushData ? new float[vc] : null;
             MaskVersion++;
             _neckLocked = new bool[vc];
-            _headOpenBoundary = new bool[vc];
-            _boneWeights = new PackedBonesWeights[vc];
-            _skinnedWorldPositions = new Vector3[vc];
-            _skinnedWorldNormals = new Vector3[vc];
+            _headOpenBoundary = needBrushData ? new bool[vc] : null;
+            _boneWeights = needBrushData ? new PackedBonesWeights[vc] : null;
+            _skinnedWorldPositions = needBrushData ? new Vector3[vc] : null;
+            _skinnedWorldNormals = needBrushData ? new Vector3[vc] : null;
 
             float minX = float.MaxValue, maxX = float.MinValue;
             float minY = float.MaxValue, maxY = float.MinValue;
@@ -469,23 +493,69 @@ return Affine.Mul(in a, in b);
                 Vector3 p = cv.Pos();
                 Vector3 n = cv.Nrm();
                 Vector3 t = cv.Tan();
-                Vector2 uv = data.Additional[i].Uv();
 
                 var vPos = new Vector3(p.x, p.y, p.z);
-                if (vPos.x < minX) minX = vPos.x; if (vPos.x > maxX) maxX = vPos.x;
-                if (vPos.y < minY) minY = vPos.y; if (vPos.y > maxY) maxY = vPos.y;
-                if (vPos.z < minZ) minZ = vPos.z; if (vPos.z > maxZ) maxZ = vPos.z;
-
                 _basePositions[i] = vPos;
                 _baseNormals[i] = new Vector3(n.x, n.y, n.z).normalized;
                 _baseTangents[i] = new Vector3(t.x, t.y, t.z).normalized;
-                _uvs[i] = new Vector2(uv.x, uv.y);
                 _sculptedPositions[i] = vPos;
-                _morphedLocalPositions[i] = vPos;
                 _currentNormals[i] = _baseNormals[i];
                 _currentTangents[i] = _baseTangents[i];
-                _boneWeights[i] = data.BoneWeights[i];
+                if (needBrushData)
+                {
+                    if (vPos.x < minX) minX = vPos.x; if (vPos.x > maxX) maxX = vPos.x;
+                    if (vPos.y < minY) minY = vPos.y; if (vPos.y > maxY) maxY = vPos.y;
+                    if (vPos.z < minZ) minZ = vPos.z; if (vPos.z > maxZ) maxZ = vPos.z;
+                    Vector2 uv = data.Additional[i].Uv();
+                    _uvs[i] = new Vector2(uv.x, uv.y);
+                    _morphedLocalPositions[i] = vPos;
+                    _boneWeights[i] = data.BoneWeights[i];
+                }
             }
+
+            _indices = new ushort[data.Indices.Length];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                _indices[i] = data.Indices[i];
+
+            _undoStack.Clear();
+            _redoStack.Clear();
+
+            // Load any existing sculpt deltas from ActiveState (exact name, or topology-identical _CharacterCreator_ <-> _Talking_ head match)
+            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, mesh.Name, vc, out var saved))
+            {
+                foreach (var kv in saved.VertexDeltas)
+                {
+                    if (kv.Key >= 0 && kv.Key < vc)
+                        _deltas[kv.Key] = kv.Value;
+                }
+            }
+            else
+            {
+                ModifiedVertexCount = 0;
+            }
+            AddHeadShapeBridge(Plugin.ActiveState);
+
+            if (!needBrushData)
+            {
+                _bindPoses = null;
+                _skinBones = null;
+                _blendshapePosDeltas = null;
+                _adjacency = null;
+                _uniqueEdges = null;
+                _headChunks = Array.Empty<SpatialChunk>();
+                _headLocalDirty = true;
+                _headWorldValid = false;
+                _prevHeadSkinBones = null;
+
+                if (HasAnyBodySculptDeltas(Plugin.ActiveState))
+                    BindCompanionBodyMesh(ctx, renderer, needBrushData: false);
+                else
+                    ClearCompanionBody();
+
+                RebuildPositionsNormalsAndUpload();
+                return true;
+            }
+
             _meshCenterX = (minX + maxX) * 0.5f;
             _meshCenter = new Vector3(_meshCenterX, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f);
 
@@ -533,33 +603,12 @@ return Affine.Mul(in a, in b);
                 }
             }
 
-            _indices = new ushort[data.Indices.Length];
-            for (uint i = 0; i < data.Indices.Length; i++)
-                _indices[i] = data.Indices[i];
-
             BuildTopology();
             DetectNeckSeamBoundary();
             _headChunks = BuildSpatialChunks(_basePositions, _indices, vc, 4, 4, 4);
             _headLocalDirty = true;
             _headWorldValid = false;
             _prevHeadSkinBones = null;
-
-            _undoStack.Clear();
-            _redoStack.Clear();
-
-            // Load any existing sculpt deltas from ActiveState (exact name, or topology-identical _CharacterCreator_ <-> _Talking_ head match)
-            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, mesh.Name, vc, out var saved))
-            {
-                foreach (var kv in saved.VertexDeltas)
-                {
-                    if (kv.Key >= 0 && kv.Key < vc)
-                        _deltas[kv.Key] = kv.Value;
-                }
-            }
-            else
-            {
-                ModifiedVertexCount = 0;
-            }
 
             // First skin Head into WORLD SPACE so companion Body binding matches vertices by true world position
             // (works even when Head & Body have completely different bind-pose origins/rotations!)
@@ -571,7 +620,7 @@ return Affine.Mul(in a, in b);
             UpdateSkinnedHeadOnly();
 
             // Bind companion Body mesh in WORLD SPACE so sculpting across the neck seam moves BOTH meshes seamlessly!
-            BindCompanionBodyMesh(ctx, renderer);
+            BindCompanionBodyMesh(ctx, renderer, needBrushData: true);
 
             RebuildPositionsNormalsAndUpload();
             UpdateSkinnedWorldMesh();
@@ -585,7 +634,7 @@ return Affine.Mul(in a, in b);
         }
     }
 
-    private void BindCompanionBodyMesh(TargetContext ctx, KandraRenderer headRenderer)
+    private void BindCompanionBodyMesh(TargetContext ctx, KandraRenderer headRenderer, bool needBrushData = true)
     {
         ClearCompanionBody();
         try
@@ -602,6 +651,7 @@ return Affine.Mul(in a, in b);
                 if (r == null || r == headRenderer || r.rendererData.mesh == null) return;
                 if (r.rendererData.mesh == _activeMesh) return;
                 string mn = r.rendererData.mesh.Name ?? "";
+                if (TargetContext.IsVfxMannequinMeshName(mn)) return;
                 string ml = mn.ToLowerInvariant();
                 if (ml.Contains("hair") || ml.Contains("beard") || ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth"))
                     return;
@@ -624,7 +674,7 @@ return Affine.Mul(in a, in b);
 
             bestBody.EnsureInitialized();
             var bMesh = bestBody.rendererData.mesh;
-            var data = KandraMeshBlob.Load(bMesh, withBlendshapes: true);
+            var data = KandraMeshBlob.Load(bMesh, withBlendshapes: needBrushData);
             if (data == null) return;
             int bvc = bMesh.vertexCount;
 
@@ -637,14 +687,14 @@ return Affine.Mul(in a, in b);
             _bodyBaseTangents = new Vector3[bvc];
             _bodyDeltas = new Vector3[bvc];
             _bodySculptedPositions = new Vector3[bvc];
-            _bodyMorphedLocalPositions = new Vector3[bvc];
+            _bodyMorphedLocalPositions = needBrushData ? new Vector3[bvc] : null;
             _bodyCurrentNormals = new Vector3[bvc];
-            _bodyMask = new float[bvc];
+            _bodyMask = needBrushData ? new float[bvc] : null;
             MaskVersion++;
             _bodySeamLocked = new bool[bvc];
-            _bodyBoneWeights = new PackedBonesWeights[bvc];
-            _bodyWorldPositions = new Vector3[bvc];
-            _bodyWorldNormals = new Vector3[bvc];
+            _bodyBoneWeights = needBrushData ? new PackedBonesWeights[bvc] : null;
+            _bodyWorldPositions = needBrushData ? new Vector3[bvc] : null;
+            _bodyWorldNormals = needBrushData ? new Vector3[bvc] : null;
 
             for (int i = 0; i < bvc; i++)
             {
@@ -657,10 +707,38 @@ return Affine.Mul(in a, in b);
                 _bodyBaseNormals[i] = new Vector3(n.x, n.y, n.z).normalized;
                 _bodyBaseTangents[i] = new Vector3(t.x, t.y, t.z).normalized;
                 _bodySculptedPositions[i] = vPos;
-                _bodyMorphedLocalPositions[i] = vPos;
                 _bodyCurrentNormals[i] = _bodyBaseNormals[i];
-                _bodyBoneWeights[i] = data.BoneWeights[i];
+                if (needBrushData)
+                {
+                    _bodyMorphedLocalPositions[i] = vPos;
+                    _bodyBoneWeights[i] = data.BoneWeights[i];
+                }
             }
+
+            _bodyIndices = new ushort[data.Indices.Length];
+            for (uint i = 0; i < data.Indices.Length; i++)
+                _bodyIndices[i] = data.Indices[i];
+
+            // Restore any saved body sculpt deltas BEFORE initial world-space skinning (only mark dirty if actually modified!)
+            bool hasSavedBodyDeltas = false;
+            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, bMesh.Name, bvc, out var savedBody) && savedBody.VertexDeltas.Count > 0)
+            {
+                foreach (var kv in savedBody.VertexDeltas)
+                {
+                    if (kv.Key >= 0 && kv.Key < bvc)
+                        _bodyDeltas[kv.Key] = kv.Value;
+                }
+                hasSavedBodyDeltas = true;
+            }
+            for (int i = 0; i < bvc; i++)
+            {
+                Vector3 morphD = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
+                _bodySculptedPositions[i] = _bodyBasePositions[i] + morphD + _bodyDeltas[i];
+            }
+            _bodyDirty = hasSavedBodyDeltas;
+
+            if (!needBrushData)
+                return;
 
             int bpCount = bMesh.bindposesCount;
             _bodyBindPoses = new float3x4[bpCount];
@@ -693,28 +771,6 @@ return Affine.Mul(in a, in b);
                     // managed copy: nothing to dispose
                 }
             }
-
-            _bodyIndices = new ushort[data.Indices.Length];
-            for (uint i = 0; i < data.Indices.Length; i++)
-                _bodyIndices[i] = data.Indices[i];
-
-            // Restore any saved body sculpt deltas BEFORE initial world-space skinning (only mark dirty if actually modified!)
-            bool hasSavedBodyDeltas = false;
-            if (TryFindCompatibleSculpt(Plugin.ActiveState.Sculpts, bMesh.Name, bvc, out var savedBody) && savedBody.VertexDeltas.Count > 0)
-            {
-                foreach (var kv in savedBody.VertexDeltas)
-                {
-                    if (kv.Key >= 0 && kv.Key < bvc)
-                        _bodyDeltas[kv.Key] = kv.Value;
-                }
-                hasSavedBodyDeltas = true;
-            }
-            for (int i = 0; i < bvc; i++)
-            {
-                Vector3 morphD = Plugin.BodyMorphs != null ? Plugin.BodyMorphs.GetMorphDelta(_bodyMeshName, i) : Vector3.zero;
-                _bodySculptedPositions[i] = _bodyBasePositions[i] + morphD + _bodyDeltas[i];
-            }
-            _bodyDirty = hasSavedBodyDeltas;
 
             // Skin ALL Body vertices into WORLD SPACE once so we can match against Head in true world coordinates!
             if (!SkinAllBodyVerticesOnce())
@@ -2788,6 +2844,7 @@ return Affine.Mul(in a, in b);
 
     public static bool HasAnySculptDeltas(RaceMenuState state)
     {
+        if (HasAnyHeadShapeBridge(state)) return true;
         if (state?.Sculpts == null || state.Sculpts.Count == 0) return false;
         foreach (var kv in state.Sculpts)
         {
@@ -2795,6 +2852,50 @@ return Affine.Mul(in a, in b);
                 return true;
         }
         return false;
+    }
+
+    /// <summary>True when <paramref name="state"/> carries a NPC Editor head-shape bridge (see RaceMenuState.HeadShapeBridges).</summary>
+    public static bool HasAnyHeadShapeBridge(RaceMenuState state)
+    {
+        if (state?.HeadShapeBridges == null || state.HeadShapeBridges.Count == 0) return false;
+        foreach (var kv in state.HeadShapeBridges)
+            if (kv.Value?.VertexDeltas != null && kv.Value.VertexDeltas.Count > 0) return true;
+        return false;
+    }
+
+    public static bool HasAnyBodySculptDeltas(RaceMenuState state)
+    {
+        if (state?.Sculpts == null || state.Sculpts.Count == 0) return false;
+        foreach (var kv in state.Sculpts)
+        {
+            if (kv.Value?.VertexDeltas == null || kv.Value.VertexDeltas.Count == 0) continue;
+            if (!RaceMenuState.IsHeadSculptKey(kv.Key)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Folds the head-shape bridge stored for the EXACT bound head mesh (no topology fallback: a bridge only makes sense on
+    /// the mesh that lacks those blendshapes) into <see cref="_deltas"/>, remembering it so it is never saved as sculpt.
+    /// Call right after <see cref="_deltas"/> was (re)loaded from the state.
+    /// </summary>
+    private void AddHeadShapeBridge(RaceMenuState state)
+    {
+        _bridgeApplied = null;
+        if (_deltas == null || _vertexCount <= 0 || string.IsNullOrEmpty(_activeMeshName)) return;
+        var bridges = state?.HeadShapeBridges;
+        if (bridges == null || !bridges.TryGetValue(_activeMeshName, out var b) || b?.VertexDeltas == null ||
+            b.VertexDeltas.Count == 0 || b.VertexCount != _vertexCount)
+            return;
+        var dense = new Vector3[_vertexCount];
+        foreach (var kv in b.VertexDeltas)
+        {
+            if (kv.Key < 0 || kv.Key >= _vertexCount) continue;
+            Vector3 d = kv.Value;
+            dense[kv.Key] = d;
+            _deltas[kv.Key] += d;
+        }
+        _bridgeApplied = dense;
     }
 
     private bool HasLiveNonZeroDeltas()
@@ -2817,17 +2918,21 @@ return Affine.Mul(in a, in b);
         if (ctx == null || !ctx.IsValid || state == null) return;
         // Fast path: skip expensive disk mesh + blendshape + seam loading when no sculpts exist and GPU is already clean!
         if (!HasAnySculptDeltas(state) && !HasLiveNonZeroDeltas())
-            return;
+            return; // (HasAnySculptDeltas also counts head-shape bridges)
         // Binding Head automatically binds companion Body mesh & restores/clears BOTH Head and Body sculpt deltas!
         var head = ctx.FindHeadRenderer();
         if (head == null || head.rendererData.mesh == null) return;
 
         // Fast path: if the same head (and companion body) clones are already bound, reload deltas in place without
         // re-reading .mdkandra / rebuilding topology & spatial chunks on every equip or preview update.
-        bool headSame = _activeRenderer == head && _activeMesh == head.rendererData.mesh && _basePositions != null && _deltas != null;
-        bool bodySame = _bodyRenderer == null
-            ? FindBestCompanionBodyRenderer(ctx, head) == null
-            : (_bodyMesh != null && _bodyRenderer.rendererData.mesh == _bodyMesh && _bodyDeltas != null);
+        bool headSame = _activeRenderer == head && _activeMesh == head.rendererData.mesh && _basePositions != null && _deltas != null &&
+                        (!ctx.IsCharacterCreator || _brushDataReady);
+        bool needBody = ctx.IsCharacterCreator || HasAnyBodySculptDeltas(state);
+        bool bodySame = !needBody
+            ? _bodyRenderer == null
+            : (_bodyRenderer == null
+                ? FindBestCompanionBodyRenderer(ctx, head) == null
+                : (_bodyMesh != null && _bodyRenderer.rendererData.mesh == _bodyMesh && _bodyDeltas != null));
         if (headSame && bodySame)
         {
             Array.Clear(_deltas, 0, _vertexCount);
@@ -2836,6 +2941,7 @@ return Affine.Mul(in a, in b);
                 foreach (var kv in hSaved.VertexDeltas)
                     if (kv.Key >= 0 && kv.Key < _vertexCount) _deltas[kv.Key] = kv.Value;
             }
+            AddHeadShapeBridge(state);
             if (_bodyDeltas != null && _bodyVertCount > 0 && !string.IsNullOrEmpty(_bodyMeshName))
             {
                 Array.Clear(_bodyDeltas, 0, _bodyVertCount);
@@ -2847,7 +2953,7 @@ return Affine.Mul(in a, in b);
                 _bodyDirty = true;
             }
             RebuildPositionsNormalsAndUpload();
-            UpdateSkinnedWorldMesh();
+            if (_brushDataReady) UpdateSkinnedWorldMesh();
             return;
         }
 
@@ -2885,13 +2991,14 @@ return Affine.Mul(in a, in b);
     public void SyncDeltasToActiveState()
     {
         if (_activeMesh != null && _deltas != null)
-            SyncMeshDeltasToState(_activeMesh.Name, _vertexCount, _deltas);
+            SyncMeshDeltasToState(_activeMesh.Name, _vertexCount, _deltas, _bridgeApplied);
         if (_bodyMesh != null && _bodyDeltas != null)
             SyncMeshDeltasToState(_bodyMesh.Name, _bodyVertCount, _bodyDeltas);
     }
 
-    private static void SyncMeshDeltasToState(string meshName, int vc, Vector3[] deltas)
+    private static void SyncMeshDeltasToState(string meshName, int vc, Vector3[] deltas, Vector3[] exclude = null)
     {
+        if (exclude != null && exclude.Length < vc) exclude = null;
         var deltaObj = new SculptMeshDelta
         {
             MeshName = meshName,
@@ -2899,8 +3006,9 @@ return Affine.Mul(in a, in b);
         };
         for (int i = 0; i < vc; i++)
         {
-            if (deltas[i].sqrMagnitude > 1e-10f)
-                deltaObj.VertexDeltas[i] = deltas[i];
+            Vector3 d = exclude != null ? deltas[i] - exclude[i] : deltas[i];
+            if (d.sqrMagnitude > 1e-10f)
+                deltaObj.VertexDeltas[i] = d;
         }
 
         if (deltaObj.VertexDeltas.Count > 0)
@@ -2935,7 +3043,12 @@ return Affine.Mul(in a, in b);
         _undoStack.Push(CaptureSparseDeltas());
         _redoStack.Clear();
         if (TargetMode != SculptTargetMode.BodyOnly)
+        {
             Array.Clear(_deltas, 0, _vertexCount);
+            // The head-shape bridge is part of the NPC's look, not of the sculpt being reset
+            if (_bridgeApplied != null && _bridgeApplied.Length == _vertexCount)
+                Array.Copy(_bridgeApplied, _deltas, _vertexCount);
+        }
         if (TargetMode != SculptTargetMode.HeadOnly && _bodyDeltas != null && _bodyVertCount > 0)
         {
             Array.Clear(_bodyDeltas, 0, _bodyVertCount);

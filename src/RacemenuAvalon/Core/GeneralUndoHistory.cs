@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Awaken.TG.Main.Heroes.CharacterCreators;
 using Cysharp.Threading.Tasks;
 using RacemenuAvalon.Engines;
@@ -30,6 +31,16 @@ public sealed class GeneralUndoHistory
     private float _lastChangeTime;
     private bool _isRestoring;
 
+    // NPC Editor studio only: the exact vanilla look (BodyFeatures copies) + sculpts belonging to each snapshot. An NPC's
+    // look usually comes from its prefab / own BodyFeatures, which creator indices cannot express (index 0 = bald default).
+    private sealed class NpcLookBox
+    {
+        public object Look;
+        public Dictionary<string, SculptMeshDelta> Sculpts;
+        public int SculptSig;
+    }
+    private ConditionalWeakTable<RaceMenuState, NpcLookBox> _npcLooks = new ConditionalWeakTable<RaceMenuState, NpcLookBox>();
+
     public int UndoCount => _undoStack.Count;
     public int RedoCount => _redoStack.Count;
     public bool IsRestoring => _isRestoring;
@@ -45,6 +56,7 @@ public sealed class GeneralUndoHistory
         _pendingSignature = 0;
         _lastChangeTime = 0f;
         _isRestoring = false;
+        _npcLooks = new ConditionalWeakTable<RaceMenuState, NpcLookBox>();
     }
 
     public void Tick(TargetContext ctx, RaceMenuState state, bool isBlocked)
@@ -57,7 +69,7 @@ public sealed class GeneralUndoHistory
 
         if (!_initialized)
         {
-            _committedSnapshot = CloneNonSculpt(state, cc);
+            _committedSnapshot = Snapshot(state, cc);
             _committedSignature = sig;
             _initialized = true;
             _dirty = false;
@@ -82,6 +94,7 @@ public sealed class GeneralUndoHistory
         else
         {
             _dirty = false;
+            RefreshBaselineSculpts(state);
         }
     }
 
@@ -90,7 +103,7 @@ public sealed class GeneralUndoHistory
         if (_committedSnapshot != null)
             PushCapped(_undoStack, _committedSnapshot);
         _redoStack.Clear();
-        _committedSnapshot = CloneNonSculpt(state, cc);
+        _committedSnapshot = Snapshot(state, cc);
         _committedSignature = sig;
         _dirty = false;
     }
@@ -130,7 +143,7 @@ public sealed class GeneralUndoHistory
             return;
         }
 
-        var currentSnap = CloneNonSculpt(state, cc);
+        var currentSnap = Snapshot(state, cc);
         var targetSnap = _undoStack.Pop();
         PushCapped(_redoStack, currentSnap);
 
@@ -150,7 +163,7 @@ public sealed class GeneralUndoHistory
 
         var cc = ctx.ActiveCreator;
         var state = Plugin.ActiveState;
-        var currentSnap = CloneNonSculpt(state, cc);
+        var currentSnap = Snapshot(state, cc);
         var targetSnap = _redoStack.Pop();
         PushCapped(_undoStack, currentSnap);
 
@@ -172,12 +185,59 @@ public sealed class GeneralUndoHistory
             bool vanillaChanged = !VanillaEquals(previousSnap.Vanilla, targetSnap.Vanilla);
             bool assetsChanged = !AssetsEquals(previousSnap.Assets, targetSnap.Assets);
 
+            // NPC Editor studio: the vanilla look is restored from the exact BodyFeatures snapshot of that step, never
+            // re-derived from creator indices (an NPC's original hair / face / skin is not a creator index).
+            var studioCc = ctx.ActiveCreator;
+            var targetBox = NpcLookOf(targetSnap);
+            var previousBox = NpcLookOf(previousSnap);
+            bool npcLook = targetBox?.Look != null && studioCc != null && !studioCc.HasBeenDiscarded &&
+                           Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(studioCc);
+            bool npcLookChanged = false;
+            if (npcLook)
+            {
+                npcLookChanged = vanillaChanged || previousBox?.Look == null || Plugin.NpcAddon.StudioLooksDiffer(previousBox.Look, targetBox.Look);
+                vanillaChanged = false;
+            }
+
             // Preserve live Sculpt deltas — general undo/redo is completely unrelated to sculpt mode
             CopyNonSculptInto(targetSnap, Plugin.ActiveState);
+            // ...except across an NPC look change (preset load / reset): the sculpts of that step belong to that look
+            if (npcLookChanged && targetBox.Sculpts != null && targetBox.SculptSig != SculptSignature(Plugin.ActiveState.Sculpts))
+                Plugin.ActiveState.Sculpts = CloneSculpts(targetBox.Sculpts);
             // Creator tattoo index follows the restored active slot BEFORE the composite is re-applied
             TattooSlots.SyncCreatorIndices(ctx, Plugin.ActiveState);
 
-            if (vanillaChanged || assetsChanged)
+            if (npcLookChanged)
+            {
+                await Plugin.NpcAddon.RestoreStudioLookAsync(studioCc, targetBox.Look);
+                ctx.Refresh();
+                if (!ctx.IsValid) return;
+            }
+
+            if (npcLookChanged || (npcLook && assetsChanged))
+            {
+                if (assetsChanged && previousSnap.Assets != null && targetSnap.Assets != null)
+                {
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.HairAssetId, targetSnap.Assets.HairAssetId, CustomAssetCategory.Hair);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.BeardAssetId, targetSnap.Assets.BeardAssetId, CustomAssetCategory.Beard);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.EyeTextureId, targetSnap.Assets.EyeTextureId, CustomAssetCategory.Eyes);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.EyebrowAssetId, targetSnap.Assets.EyebrowAssetId, CustomAssetCategory.Eyebrows);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.FaceSkinAssetId, targetSnap.Assets.FaceSkinAssetId, CustomAssetCategory.FaceSkin);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.BodySkinAssetId, targetSnap.Assets.BodySkinAssetId, CustomAssetCategory.BodySkin);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.FaceTattooAssetId, targetSnap.Assets.FaceTattooAssetId, CustomAssetCategory.FaceTattoo);
+                    await RemoveClearedCustomAssetAsync(ctx, previousSnap.Assets.BodyTattooAssetId, targetSnap.Assets.BodyTattooAssetId, CustomAssetCategory.BodyTattoo);
+                }
+                if (!npcLookChanged)
+                    RevertDisabledColors(ctx, previousSnap.Colors, Plugin.ActiveState.Colors);
+                // The restored vanilla parts re-spawned: custom parts (hair, skins, ...) are re-asserted on top of them
+                await Plugin.Applier.ApplyAllAsync(ctx, Plugin.ActiveState, includeAssets: true, isPresetLoad: false);
+                ctx.Refresh();
+                if (ctx.IsValid)
+                    Plugin.Morphs.ApplyAll(ctx, Plugin.ActiveState, resetUnspecified: true); // dropped morph keys -> restored look's weights
+                if (owner != null)
+                    RefreshOwnerUI(owner);
+            }
+            else if (vanillaChanged || assetsChanged)
             {
                 // When undoing/redoing a custom asset back to vanilla ("") without a vanilla preset reload,
                 // explicitly remove the old custom part first so ApplyAllAsync doesn't skip the empty ID!
@@ -206,7 +266,7 @@ public sealed class GeneralUndoHistory
 
             // Re-sync committed baseline after restore so we never record the restore itself as a new edit
             var cc = ctx.ActiveCreator;
-            _committedSnapshot = CloneNonSculpt(Plugin.ActiveState, cc);
+            _committedSnapshot = Snapshot(Plugin.ActiveState, cc);
             _committedSignature = ComputeNonSculptSignature(Plugin.ActiveState, cc);
             _initialized = true;
             _dirty = false;
@@ -275,6 +335,77 @@ public sealed class GeneralUndoHistory
     private static void RestoreVanillaHairOrBeard(TargetContext ctx, bool isBeard)
     {
         Plugin.Colors?.RevertHairOrBeardColor(ctx, isBeard);
+    }
+
+    /// <summary>A non-sculpt snapshot; inside an NPC studio it also carries the exact vanilla look and the sculpts.</summary>
+    private RaceMenuState Snapshot(RaceMenuState state, CharacterCreator cc)
+    {
+        var snap = CloneNonSculpt(state, cc);
+        object look = null;
+        try
+        {
+            if (cc != null && !cc.HasBeenDiscarded && Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(cc))
+                look = Plugin.NpcAddon.CaptureStudioLook(cc);
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogWarning($"[GeneralUndo] Capturing the NPC studio look failed: {ex.Message}");
+        }
+        if (look != null)
+        {
+            _npcLooks.Add(snap, new NpcLookBox
+            {
+                Look = look,
+                Sculpts = CloneSculpts(state.Sculpts),
+                SculptSig = SculptSignature(state.Sculpts)
+            });
+        }
+        return snap;
+    }
+
+    private NpcLookBox NpcLookOf(RaceMenuState snap) =>
+        snap != null && _npcLooks.TryGetValue(snap, out var box) ? box : null;
+
+    /// <summary>
+    /// Sculpt strokes are synced into the state at stroke end but never commit a general undo step: keep the committed
+    /// baseline's sculpts current, so undoing a later NPC preset load returns to the sculpts that were really there.
+    /// </summary>
+    private void RefreshBaselineSculpts(RaceMenuState state)
+    {
+        var box = NpcLookOf(_committedSnapshot);
+        if (box == null || state == null) return;
+        int sig = SculptSignature(state.Sculpts);
+        if (sig == box.SculptSig) return;
+        box.Sculpts = CloneSculpts(state.Sculpts);
+        box.SculptSig = sig;
+    }
+
+    private static Dictionary<string, SculptMeshDelta> CloneSculpts(Dictionary<string, SculptMeshDelta> src)
+    {
+        var copy = new Dictionary<string, SculptMeshDelta>(StringComparer.Ordinal);
+        if (src == null) return copy;
+        foreach (var kv in src)
+            if (kv.Value != null) copy[kv.Key] = kv.Value.Clone();
+        return copy;
+    }
+
+    private static int SculptSignature(Dictionary<string, SculptMeshDelta> sculpts)
+    {
+        if (sculpts == null || sculpts.Count == 0) return 0;
+        unchecked
+        {
+            int h = 0;
+            foreach (var kv in sculpts)
+            {
+                var d = kv.Value;
+                if (d?.VertexDeltas == null) continue;
+                float sum = 0f;
+                foreach (var v in d.VertexDeltas)
+                    sum += v.Key * 0.0001f + v.Value.x * 3f + v.Value.y * 5f + v.Value.z * 7f;
+                h ^= HashStr(kv.Key) * 397 ^ d.VertexDeltas.Count * 31 ^ Mathf.RoundToInt(sum * 100000f);
+            }
+            return h;
+        }
     }
 
     private static RaceMenuState CloneNonSculpt(RaceMenuState src, CharacterCreator cc)

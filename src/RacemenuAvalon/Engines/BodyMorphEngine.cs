@@ -203,6 +203,9 @@ public sealed unsafe class BodyMorphEngine
     private KandraRig _boundRig;
     private int _boundSignature;
     private MorphableMesh _refMesh;
+    private Matrix4x4 _refToCanon = Matrix4x4.identity;
+    private Dictionary<int, int> _refSlots;
+    private float _canonScale = 1f;
 
     // Canonical frame constants (all evaluation happens in canonical bind space)
     private Vector3 _rigRight = Vector3.right;
@@ -387,6 +390,38 @@ public sealed unsafe class BodyMorphEngine
         mm.HasUploadedNonZero = bodyHasMorph || headNonZero;
         if (mm.HasUploadedNonZero && mm.Mesh != null)
             _sessionTouched[mm.Mesh.GetInstanceID()] = mm;
+    }
+
+    /// <summary>True when ANY body-morph slider, granular muscle, or bone-girth taper compensation will deform body/armor meshes.</summary>
+    public static bool IsAnyMorphActive(RaceMenuState state)
+    {
+        if (state == null) return false;
+        if (Mathf.Abs(Mathf.Clamp(state.DeltoidSize, 0.50f, 1.75f) - 1f) > 0.002f ||
+            Mathf.Abs(Mathf.Clamp(state.UpperTorsoSize, 0.50f, 1.75f) - 1f) > 0.002f ||
+            Mathf.Abs(Mathf.Clamp(state.ChestBustSize, 0.50f, 1.75f) - 1f) > 0.002f ||
+            Mathf.Abs(Mathf.Clamp(state.GlutesSize, 0.50f, 1.75f) - 1f) > 0.002f)
+            return true;
+        if (state.MuscleMorphs != null && state.MuscleMorphs.Count > 0)
+        {
+            foreach (var kv in state.MuscleMorphs)
+                if (kv.Value != null && !kv.Value.IsIdentity) return true;
+        }
+        var bones = Plugin.Bones;
+        if (bones != null)
+        {
+            bones.GetWaistScales(state, out var wLo, out var wMid);
+            if ((wLo - Vector3.one).sqrMagnitude > 4e-6f || (wMid - Vector3.one).sqrMagnitude > 4e-6f) return true;
+            if (Mathf.Abs(bones.GetUpperArmGirth(state, true) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetUpperArmGirth(state, false) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetForearmGirth(state, true) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetForearmGirth(state, false) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetThighGirth(state, true) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetThighGirth(state, false) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetCalfGirth(state, true) - 1f) > 0.002f ||
+                Mathf.Abs(bones.GetCalfGirth(state, false) - 1f) > 0.002f)
+                return true;
+        }
+        return false;
     }
 
     public void ApplyAll(TargetContext ctx, RaceMenuState state)
@@ -1857,11 +1892,15 @@ public sealed unsafe class BodyMorphEngine
         unchecked
         {
             int h = 17;
+            var head = ctx.FindHeadRenderer();
+            var headMesh = head?.rendererData.mesh;
             foreach (var r in ctx.Renderers)
             {
-                if (r == null || r.rendererData.mesh == null) continue;
+                if (r == null || r == head || r.rendererData.mesh == null) continue;
+                var m = r.rendererData.mesh;
+                if (m == headMesh || IsExcludedMeshName(m.Name)) continue;
                 h = h * 31 + r.GetInstanceID();
-                h = h * 31 + r.rendererData.mesh.GetInstanceID();
+                h = h * 31 + m.GetInstanceID();
             }
             return h;
         }
@@ -1869,6 +1908,7 @@ public sealed unsafe class BodyMorphEngine
 
     private static bool IsExcludedMeshName(string meshName)
     {
+        if (TargetContext.IsVfxMannequinMeshName(meshName)) return true;
         string ml = (meshName ?? "").ToLowerInvariant();
         return ml.Contains("head") || ml.Contains("face") || ml.Contains("hair") || ml.Contains("beard") ||
                ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth");
@@ -1917,17 +1957,25 @@ public sealed unsafe class BodyMorphEngine
         sig = ComputeRendererSignature(ctx); // renderers may have just switched to their copies
 
         var prevRoot = _boundRoot;
+        var prevRig = _boundRig;
+        var prevRefMesh = _refMesh;
         bool sameRoot = prevRoot != null && RuntimeCompat.Same(prevRoot, ctx.RootObject);
+        bool sameRig = sameRoot && prevRig != null && RuntimeCompat.Same(prevRig, ctx.Rig);
 
         var previous = new List<MorphableMesh>(_meshes);
+        Dictionary<int, MorphableMesh> prevByMeshId = null;
+        if (sameRig && previous.Count > 0)
+        {
+            prevByMeshId = new Dictionary<int, MorphableMesh>(previous.Count);
+            for (int i = 0; i < previous.Count; i++)
+            {
+                var pm = previous[i];
+                if (pm?.Mesh != null) prevByMeshId[pm.Mesh.GetInstanceID()] = pm;
+            }
+        }
+
         _meshes.Clear();
         _byName.Clear();
-        _refMesh = null;
-        _seamPoints = Array.Empty<Vector3>();
-        _probeGrid.Clear();
-        _probeCache.Clear();
-        _thxValid = false;
-        _waistBandValid = false;
         _boundRoot = ctx.RootObject;
         _boundRig = ctx.Rig;
         _boundSignature = sig;
@@ -1941,13 +1989,29 @@ public sealed unsafe class BodyMorphEngine
         var headRenderer = ctx.FindHeadRenderer();
         var headMesh = headRenderer != null ? headRenderer.rendererData.mesh : null;
         var boundMeshIds = new HashSet<int>();
+        List<MorphableMesh> newlyLoaded = null;
+        bool keptRefMesh = false;
 
         foreach (var r in ctx.Renderers)
         {
             if (r == null || r == headRenderer || r.rendererData.mesh == null) continue;
             var mesh = r.rendererData.mesh;
             if (mesh == headMesh || IsExcludedMeshName(mesh.Name)) continue;
-            if (!boundMeshIds.Add(mesh.GetInstanceID())) continue;
+            int meshId = mesh.GetInstanceID();
+            if (!boundMeshIds.Add(meshId)) continue;
+
+            // Incremental reuse on the same (RootObject, Rig): keep already-bound body & clothing meshes (and their
+            // canonical positions, welds, and seam protection) so equipping a single item never re-reads every mesh!
+            if (prevByMeshId != null && prevByMeshId.TryGetValue(meshId, out var reused) && reused.Mesh != null)
+            {
+                reused.Renderer = r;
+                _meshes.Add(reused);
+                if (!_byName.ContainsKey(mesh.Name))
+                    _byName[mesh.Name] = reused;
+                if (ReferenceEquals(reused, prevRefMesh))
+                    keptRefMesh = true;
+                continue;
+            }
 
             var mm = LoadMorphableMesh(mgr, r, mesh);
             if (mm != null)
@@ -1955,6 +2019,7 @@ public sealed unsafe class BodyMorphEngine
                 _meshes.Add(mm);
                 if (!_byName.ContainsKey(mesh.Name))
                     _byName[mesh.Name] = mm;
+                (newlyLoaded ??= new List<MorphableMesh>()).Add(mm);
             }
         }
 
@@ -1967,16 +2032,7 @@ public sealed unsafe class BodyMorphEngine
             {
                 if (old.Mesh == null || !old.HasUploadedNonZero) continue;
                 int oldId = old.Mesh.GetInstanceID();
-                bool stillBound = false;
-                for (int i = 0; i < _meshes.Count; i++)
-                {
-                    if (_meshes[i].Mesh != null && _meshes[i].Mesh.GetInstanceID() == oldId)
-                    {
-                        stillBound = true;
-                        break;
-                    }
-                }
-                if (stillBound) continue;
+                if (boundMeshIds.Contains(oldId)) continue;
                 KandraGpu.Upload(old.Mesh, old.BasePositions, old.BaseNormals, old.BaseTangents, old.VertCount, true, "BodyMorph");
                 old.HasUploadedNonZero = false;
                 _sessionTouched.Remove(oldId);
@@ -1998,9 +2054,35 @@ public sealed unsafe class BodyMorphEngine
 
         if (_meshes.Count == 0)
         {
+            _refMesh = null;
             _boundSignature = 0;
             return false;
         }
+
+        // Fast incremental path: same rig and same reference body mesh -> canonical frame, probe grid, thorax table, and
+        // waist band are still valid! Only map the newly added mesh(es) into canonical space.
+        if (sameRig && keptRefMesh && _refMesh != null && _refSlots != null)
+        {
+            if (newlyLoaded != null)
+            {
+                Transform[] bones = rig.bones;
+                for (int i = 0; i < newlyLoaded.Count; i++)
+                {
+                    var mm = newlyLoaded[i];
+                    PrepareMeshCanonical(mm, _refMesh, _refSlots, _refToCanon, bones, _canonScale);
+                    ComputeSeamProtect(mm);
+                }
+            }
+            return true;
+        }
+
+        _refMesh = null;
+        _refSlots = null;
+        _seamPoints = Array.Empty<Vector3>();
+        _probeGrid.Clear();
+        _probeCache.Clear();
+        _thxValid = false;
+        _waistBandValid = false;
 
         if (!BuildCanonicalSpace(ctx, rig, headRenderer))
         {
@@ -2249,23 +2331,11 @@ public sealed unsafe class BodyMorphEngine
         _rigForward = Vector3.forward;
 
         // 6. Canonical vertex data for every bound mesh (clothing mapped into the body's bind space via a shared bone)
+        _refToCanon = refToCanon;
+        _refSlots = refSlots;
+        _canonScale = scale;
         foreach (var mm in _meshes)
-        {
-            mm.MeshToRef = mm == refMesh ? Matrix4x4.identity : ComputeMeshToRef(mm, refMesh, refSlots, bones);
-            Matrix4x4 toCanon = refToCanon * mm.MeshToRef;
-            Matrix4x4 canonToMesh = toCanon.inverse;
-            Matrix4x4 normalMat = canonToMesh.transpose;
-            mm.CanonToMesh = canonToMesh;
-            for (int i = 0; i < mm.VertCount; i++)
-            {
-                mm.CanonPositions[i] = toCanon.MultiplyPoint3x4(mm.BasePositions[i]);
-                Vector3 n = normalMat.MultiplyVector(mm.BaseNormals[i]);
-                mm.CanonNormals[i] = n.sqrMagnitude > 1e-12f ? n.normalized : Vector3.up;
-            }
-            float mmDet = Mathf.Abs(toCanon.determinant);
-            float mmScale = (mmDet > 1e-12f && !float.IsNaN(mmDet) && !float.IsInfinity(mmDet)) ? Mathf.Pow(mmDet, 1f / 3f) : scale;
-            BuildWelds(mm, 0.00002f / Mathf.Clamp(mmScale, 1e-4f, 1e4f));
-        }
+            PrepareMeshCanonical(mm, refMesh, refSlots, refToCanon, bones, scale);
 
         // 7. Head <-> Body neck seam points, then per-vertex seam protection
         BuildSeamPoints(headRenderer, refMesh, refSlots, refToCanon, bones, scale);
@@ -2281,6 +2351,25 @@ public sealed unsafe class BodyMorphEngine
             $"neck={(_hasNeck ? (_neckPos.y - yHJ).ToString("F3") : "n/a")} m, halfShoulder={Mathf.Abs(_armPosR.x):F3} m, " +
             $"arms={_hasArmL && _hasArmR}, breasts={_hasBreastL && _hasBreastR}, hips={_hasHips}).");
         return true;
+    }
+
+    private static void PrepareMeshCanonical(MorphableMesh mm, MorphableMesh refMesh, Dictionary<int, int> refSlots,
+        Matrix4x4 refToCanon, Transform[] bones, float scale)
+    {
+        mm.MeshToRef = mm == refMesh ? Matrix4x4.identity : ComputeMeshToRef(mm, refMesh, refSlots, bones);
+        Matrix4x4 toCanon = refToCanon * mm.MeshToRef;
+        Matrix4x4 canonToMesh = toCanon.inverse;
+        Matrix4x4 normalMat = canonToMesh.transpose;
+        mm.CanonToMesh = canonToMesh;
+        for (int i = 0; i < mm.VertCount; i++)
+        {
+            mm.CanonPositions[i] = toCanon.MultiplyPoint3x4(mm.BasePositions[i]);
+            Vector3 n = normalMat.MultiplyVector(mm.BaseNormals[i]);
+            mm.CanonNormals[i] = n.sqrMagnitude > 1e-12f ? n.normalized : Vector3.up;
+        }
+        float mmDet = Mathf.Abs(toCanon.determinant);
+        float mmScale = (mmDet > 1e-12f && !float.IsNaN(mmDet) && !float.IsInfinity(mmDet)) ? Mathf.Pow(mmDet, 1f / 3f) : scale;
+        BuildWelds(mm, 0.00002f / Mathf.Clamp(mmScale, 1e-4f, 1e4f));
     }
 
     private static bool TryBindPosition(MorphableMesh mesh, Dictionary<int, int> slots, Dictionary<Transform, int> tfToIdx, Transform[] bones, int rigIdx, out Vector3 pos)

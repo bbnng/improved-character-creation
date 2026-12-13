@@ -72,7 +72,7 @@ public sealed class TargetContext
                 Features = display;
                 RootObject = go;
                 Rig = go.GetComponentInChildren<KandraRig>(true);
-                Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+                Renderers = CollectCharacterRenderers(go, Rig, filterGameplaySockets: false);
                 Markers = go.GetComponentInChildren<RenderersMarkers>(true);
                 ActiveCamera = StudioCreator.HeroRenderer?.Camera ?? Camera.main;
                 return true;
@@ -103,7 +103,7 @@ public sealed class TargetContext
                 Features = display;
                 RootObject = go;
                 Rig = go.GetComponentInChildren<KandraRig>(true);
-                Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+                Renderers = CollectCharacterRenderers(go, Rig, filterGameplaySockets: false);
                 Markers = go.GetComponentInChildren<RenderersMarkers>(true);
                 ActiveCamera = ActiveCreator.HeroRenderer?.Camera ?? Camera.main;
                 return true;
@@ -123,7 +123,7 @@ public sealed class TargetContext
                 Features = bodyFeatures;
                 RootObject = go;
                 Rig = go.GetComponentInChildren<KandraRig>(true);
-                Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+                Renderers = CollectCharacterRenderers(go, Rig, filterGameplaySockets: true);
                 Markers = go.GetComponentInChildren<RenderersMarkers>(true);
                 ActiveCamera = Camera.main;
                 return true;
@@ -177,7 +177,7 @@ public sealed class TargetContext
         Features = features;
         RootObject = go;
         Rig = go.GetComponentInChildren<KandraRig>(true);
-        Renderers = go.GetComponentsInChildren<KandraRenderer>(true);
+        Renderers = CollectCharacterRenderers(go, Rig, filterGameplaySockets: false);
         Markers = go.GetComponentInChildren<RenderersMarkers>(true);
         ActiveCamera = Camera.main;
         return true;
@@ -199,25 +199,38 @@ public sealed class TargetContext
     }
 
     /// <summary>
-    /// True when <paramref name="r"/> belongs to a renderer group listed in <see cref="Isolation"/> (always true outside NPCs).
+    /// True when <paramref name="r"/> belongs to a renderer group listed in <see cref="Isolation"/>.
     /// Head companions follow face sliders / head sculpts; everything else (skin + clothing) follows body morphs / sculpts.
     /// The body skin also carries the back of the skull, so face edits need it too.
     /// </summary>
     public bool ShouldIsolate(KandraRenderer r, KandraRenderer head)
     {
-        if (!IsNpc) return true;
         if (r == null) return false;
+        var mesh = r.rendererData.mesh;
+        string mn = mesh != null ? (mesh.Name ?? "") : "";
+        if (IsVfxMannequinMeshName(mn)) return false;
+        if (IsCharacterCreator) return true;
         var needs = Isolation;
         if (needs == IsolationNeeds.None) return false;
         if (needs == IsolationNeeds.All) return true;
         if (head != null && RuntimeCompat.Same(r, head)) return (needs & IsolationNeeds.Face) != 0;
-        var mesh = r.rendererData.mesh;
-        string mn = mesh != null ? (mesh.Name ?? "") : "";
         if (IsHeadCompanionMeshName(mn)) return (needs & IsolationNeeds.Face) != 0;
         if ((needs & IsolationNeeds.Body) != 0) return true;
-        // Face only: the body skin (back / top of the skull lives on the body mesh)
+        // Face only: the body skin (back / top of the skull lives on the body mesh). Not the 512-vertex VFX mannequin
+        // ('Mesh_VFXBody_Mesh_BaseMannequin', a disabled effect shell nothing writes), not first-person bodies, and not separate hand meshes.
         return mn.IndexOf("body", StringComparison.OrdinalIgnoreCase) >= 0 &&
-               mn.IndexOf("fpp", StringComparison.OrdinalIgnoreCase) < 0;
+               mn.IndexOf("fpp", StringComparison.OrdinalIgnoreCase) < 0 &&
+               mn.IndexOf("hand", StringComparison.OrdinalIgnoreCase) < 0 &&
+               mn.IndexOf("vfx", StringComparison.OrdinalIgnoreCase) < 0 &&
+               mn.IndexOf("mannequin", StringComparison.OrdinalIgnoreCase) < 0;
+    }
+
+    public static bool IsVfxMannequinMeshName(string meshName)
+    {
+        if (string.IsNullOrEmpty(meshName)) return false;
+        return meshName.IndexOf("vfxbody", StringComparison.OrdinalIgnoreCase) >= 0 ||
+               (meshName.IndexOf("vfx", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                meshName.IndexOf("mannequin", StringComparison.OrdinalIgnoreCase) >= 0);
     }
 
     public static bool IsHeadCompanionMeshName(string meshName)
@@ -227,16 +240,88 @@ public sealed class TargetContext
                ml.Contains("eye") || ml.Contains("brow") || ml.Contains("lash") || ml.Contains("teeth") || ml.Contains("tongue");
     }
 
-    /// <summary>The renderers <see cref="Engines.MeshIsolation"/> should give private copies to (all of them outside NPCs).</summary>
+    /// <summary>
+    /// Collects only character body/face/clothing KandraRenderers under <paramref name="go"/>, excluding foreign-rig
+    /// weapons/bows/props, weapon/spell/sheath socket subtrees (MainHand/OffHand/Wrists/VSG_*), and VFX mannequins.
+    /// Prevents weapon equip/unequip, spell casting hand raises, and combat VFX in 3rd person from churning signatures
+    /// and forcing full-character isolation / morph rebinds.
+    /// </summary>
+    private static KandraRenderer[] CollectCharacterRenderers(GameObject go, KandraRig rig, bool filterGameplaySockets)
+    {
+        if (go == null) return Array.Empty<KandraRenderer>();
+        var raw = go.GetComponentsInChildren<KandraRenderer>(true);
+        if (raw == null || raw.Length == 0) return Array.Empty<KandraRenderer>();
+
+        Transform mainHand = null, offHand = null, mainWrist = null, offWrist = null;
+        if (filterGameplaySockets)
+        {
+            try
+            {
+                var vhc = Hero.Current?.VHeroController;
+                var body = vhc != null && !vhc.InBodyLoading ? vhc.BodyData : null;
+                if (body != null)
+                {
+                    mainHand = body.mainHand;
+                    offHand = body.offHand;
+                    mainWrist = body.mainHandWrist;
+                    offWrist = body.offHandWrist;
+                }
+            }
+            catch { }
+        }
+
+        Transform rootTf = go.transform;
+        List<KandraRenderer> kept = null;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            var r = raw[i];
+            if (r == null) continue;
+            var mesh = r.rendererData.mesh;
+            if (mesh != null && IsVfxMannequinMeshName(mesh.Name))
+            {
+                if (kept == null) { kept = new List<KandraRenderer>(raw.Length); for (int j = 0; j < i; j++) if (raw[j] != null) kept.Add(raw[j]); }
+                continue;
+            }
+            // Weapons (bows, animated staves, props) carry their own KandraRig: never treat them as hero body/armor.
+            if (rig != null && r.rendererData.rig != null && !RuntimeCompat.Same(r.rendererData.rig, rig))
+            {
+                if (kept == null) { kept = new List<KandraRenderer>(raw.Length); for (int j = 0; j < i; j++) if (raw[j] != null) kept.Add(raw[j]); }
+                continue;
+            }
+            if (filterGameplaySockets && IsUnderGameplayWeaponOrVfxSocket(r.transform, rootTf, mainHand, offHand, mainWrist, offWrist))
+            {
+                if (kept == null) { kept = new List<KandraRenderer>(raw.Length); for (int j = 0; j < i; j++) if (raw[j] != null) kept.Add(raw[j]); }
+                continue;
+            }
+            kept?.Add(r);
+        }
+        return kept != null ? kept.ToArray() : raw;
+    }
+
+    private static bool IsUnderGameplayWeaponOrVfxSocket(Transform tf, Transform rootTf,
+        Transform mainHand, Transform offHand, Transform mainWrist, Transform offWrist)
+    {
+        if (tf == null) return false;
+        int guard = 0;
+        for (var cur = tf; cur != null && !RuntimeCompat.Same(cur, rootTf) && guard++ < 64; cur = cur.parent)
+        {
+            if ((mainHand != null && RuntimeCompat.Same(cur, mainHand)) ||
+                (offHand != null && RuntimeCompat.Same(cur, offHand)) ||
+                (mainWrist != null && RuntimeCompat.Same(cur, mainWrist)) ||
+                (offWrist != null && RuntimeCompat.Same(cur, offWrist)))
+                return true;
+            string n = cur.name;
+            if (n != null && n.StartsWith("VSG_", StringComparison.Ordinal))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>The renderers <see cref="Engines.MeshIsolation"/> should give private copies to.</summary>
     public List<KandraRenderer> GetRenderersToIsolate()
     {
         var list = new List<KandraRenderer>(Renderers.Length);
-        if (!IsNpc)
-        {
-            list.AddRange(Renderers);
-            return list;
-        }
-        if (Isolation == IsolationNeeds.None) return list;
+        if (!IsCharacterCreator && Isolation == IsolationNeeds.None) return list;
         var head = FindHeadRenderer();
         foreach (var r in Renderers)
             if (ShouldIsolate(r, head)) list.Add(r);
@@ -264,14 +349,15 @@ public sealed class TargetContext
     {
         var go = features?.SafeGameObject;
         if (features == null || go == null) return null;
+        var rig = go.GetComponentInChildren<KandraRig>(true);
         return new TargetContext
         {
             IsCharacterCreator = false,
             ActiveCreator = null,
             Features = features,
             RootObject = go,
-            Rig = go.GetComponentInChildren<KandraRig>(true),
-            Renderers = go.GetComponentsInChildren<KandraRenderer>(true),
+            Rig = rig,
+            Renderers = CollectCharacterRenderers(go, rig, filterGameplaySockets: false),
             Markers = go.GetComponentInChildren<RenderersMarkers>(true),
             ActiveCamera = Camera.main
         };

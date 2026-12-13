@@ -2146,8 +2146,24 @@ public sealed class NativePanels
             Plugin.Colors.RevertEyeColor(ctx);
             Plugin.Colors.ApplyEyeShaderParams(ctx, cur.Colors, forceApply: true);
 
+            // NPC Editor: "Reset All" also puts the NPC's ORIGINAL vanilla look back on the studio (hair, face skin, head
+            // shape, skin / eye colors, prefab-baked textures). Clearing only the RaceMenu deltas would leave a loaded
+            // preset's vanilla hair / face skin / head shape on the NPC.
+            var cc = ctx?.ActiveCreator;
+            bool npcStudio = cc != null && !cc.HasBeenDiscarded && Plugin.NpcAddon != null && Plugin.NpcAddon.IsNpcCreator(cc);
+            if (npcStudio)
+            {
+                await Plugin.NpcAddon.ResetStudioToOriginalAsync(cc);
+                ctx.Refresh();
+                if (ctx.IsValid)
+                {
+                    Plugin.Morphs.ApplyAll(ctx, Plugin.ActiveState);
+                    Plugin.Assets.NotifyHeadShapeChanged(ctx);
+                }
+            }
+
             owner.RebuildCustomTabContent();
-            owner.ShowToast("Reset all RaceMenu customizations");
+            owner.ShowToast(npcStudio ? "Restored this NPC's original look" : "Reset all RaceMenu customizations");
         }
         catch (Exception ex)
         {

@@ -24,8 +24,8 @@ public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "com.racemenu.avalon";
     public const string PluginName = "RaceMenu Avalon";
-    public const string PluginVersion = "0.8.4";
-    public const string DisplayVersion = "b0.8.4";
+    public const string PluginVersion = "0.8.5";
+    public const string DisplayVersion = "b0.8.5";
 
     public static Plugin Instance { get; private set; }
 #if IL2CPP

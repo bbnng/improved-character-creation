@@ -4,6 +4,7 @@ using Awaken.TG.Assets;
 using Awaken.TG.Graphics.Cutscenes;
 using Awaken.TG.Main.Character.Features;
 using Awaken.TG.Main.Heroes.CharacterCreators;
+using Cysharp.Threading.Tasks;
 using UnityEngine;
 
 namespace RacemenuAvalon.Core;
@@ -53,6 +54,31 @@ public interface INpcAddon
 
     /// <summary>Called once the studio preview body for an NPC creator finishes loading (mirrors baked prefab blendshapes/skin).</summary>
     void OnStudioPreviewReady(CharacterCreator cc);
+
+    /// <summary>
+    /// Intercepts <c>CharacterDefaultClothes.AddTo</c> on the studio preview body. Returns true to skip spawning the Hero
+    /// body prefab's default underwear (bra / pants) on an NPC studio: the NPC's own underwear arrives with its copied
+    /// <see cref="BodyFeatures"/>, so the studio shows only what the NPC really wears in the world.
+    /// </summary>
+    bool SkipStudioDefaultClothes(BodyFeatures features);
+
+    /// <summary>
+    /// The exact vanilla look currently on an NPC studio (BodyFeatures copies + creator indices), recorded with each
+    /// undo step. Returns null when <paramref name="cc"/> is not an NPC creator (the hero keeps index-based undo).
+    /// </summary>
+    object CaptureStudioLook(CharacterCreator cc);
+
+    /// <summary>True when two looks from <see cref="CaptureStudioLook"/> differ (so undo / redo has to restore it).</summary>
+    bool StudioLooksDiffer(object a, object b);
+
+    /// <summary>
+    /// Puts a look recorded by <see cref="CaptureStudioLook"/> back on the NPC studio (never re-derived from creator
+    /// indices: index 0 is the bald default head, not the NPC). Returns true when the studio features were restored.
+    /// </summary>
+    UniTask<bool> RestoreStudioLookAsync(CharacterCreator cc, object look);
+
+    /// <summary>Presets tab "Reset All" inside an NPC creator: restores the NPC's original pre-edit vanilla look on the studio.</summary>
+    UniTask<bool> ResetStudioToOriginalAsync(CharacterCreator cc);
 
     /// <summary>Adds NPC Editor header/controls inside the real <see cref="VCharacterCreator"/> overlay.</summary>
     void CustomizeCreatorUI(CharacterCreator cc, VCharacterCreator view, Transform overlayRoot);
